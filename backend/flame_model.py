@@ -37,19 +37,30 @@ def load_flame_template(pkl_path: str | Path) -> dict:
 
 
 def compute_face_uvs(vertices_m: np.ndarray) -> np.ndarray:
-    """Compute seamless front-focused cylindrical UV coordinates in [0, 1]."""
-    cx, cy, cz = 0.0, -0.015, -0.015
-    dx = vertices_m[:, 0] - cx
-    dz = vertices_m[:, 2] - cz
+    """Compute seam-free nose-centered Azimuthal Equidistant (Polar) UV coordinates in [0, 1].
 
-    theta = np.arctan2(dx, dz)  # [-pi, pi], 0 is +Z front
-    norm_theta = theta / np.pi  # [-1, 1]
-    u = 0.5 + 0.5 * np.sign(norm_theta) * (np.abs(norm_theta) ** 0.72)
+    Eliminates the cylindrical atan2 back-of-head/neck wrap-around seam completely
+    while preserving exact 5023 FLAME vertex indexing and maximizing frontal resolution.
+    """
+    cx, cy, cz = 0.0, -0.010, -0.010
+    vx = vertices_m[:, 0] - cx
+    vy = vertices_m[:, 1] - cy
+    vz = vertices_m[:, 2] - cz
 
-    y_min, y_max = vertices_m[:, 1].min(), vertices_m[:, 1].max()
-    v = 1.0 - np.clip((vertices_m[:, 1] - y_min) / (y_max - y_min + 1e-8), 0.0, 1.0)
+    norm = np.maximum(np.sqrt(vx * vx + vy * vy + vz * vz), 1e-8)
+    nx = vx / norm
+    ny = vy / norm
+    nz = vz / norm
 
-    return np.stack([np.clip(u, 0.001, 0.999), np.clip(v, 0.001, 0.999)], axis=1).astype(np.float32)
+    # Angle from +Z (nose front = 0, ears/scalp/chin = pi/2, single back-of-head pole = pi)
+    alpha = np.arccos(np.clip(nz, -1.0, 1.0))
+    radius = 0.48 * ((alpha / np.pi) ** 0.82)
+
+    rho_xy = np.maximum(np.sqrt(nx * nx + ny * ny), 1e-8)
+    u = 0.5 + radius * (nx / rho_xy)
+    v = 0.5 - radius * (ny / rho_xy)
+
+    return np.stack([np.clip(u, 0.002, 0.998), np.clip(v, 0.002, 0.998)], axis=1).astype(np.float32)
 
 
 def align_and_scale_vertices(vertices_m: np.ndarray) -> Tuple[np.ndarray, dict]:

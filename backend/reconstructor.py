@@ -309,6 +309,8 @@ class KatanReconstructor:
         v_tpl_t = torch.tensor(v_tpl, dtype=torch.float32, device=dev)
         n_shape = min(64, int(self.flame["shape_dirs"].shape[2]))
         shapedirs_t = torch.tensor(self.flame["shape_dirs"][:, :, :n_shape], dtype=torch.float32, device=dev)
+        n_expr = min(20, int(self.flame["expr_dirs"].shape[2]))
+        exprdirs_t = torch.tensor(self.flame["expr_dirs"][:, :, :n_expr], dtype=torch.float32, device=dev)
         lm_obs_t = torch.tensor(lm_aligned, dtype=torch.float32, device=dev)
         lm_idx_t = torch.tensor(dst_idx, dtype=torch.long, device=dev)
         # Moderate boost on nasal bridge/tip landmarks without overwhelming eye/mouth balance
@@ -322,15 +324,20 @@ class KatanReconstructor:
         edge_u_t = torch.tensor(self.edge_u, dtype=torch.long, device=dev)
         edge_v_t = torch.tensor(self.edge_v, dtype=torch.long, device=dev)
 
-        # Stage 1: Global FLAME shape betas + fine alignment refinement (clamped to +/-3 std so eyelids/lips never fold)
+        # Stage 1: Global FLAME shape betas + expression modes (fits eyelids/lips to photo cleanly)
         beta = torch.zeros(n_shape, dtype=torch.float32, device=dev, requires_grad=True)
+        expr = torch.zeros(n_expr, dtype=torch.float32, device=dev, requires_grad=True)
         d_scale = torch.tensor(1.0, dtype=torch.float32, device=dev, requires_grad=True)
         d_trans = torch.zeros(3, dtype=torch.float32, device=dev, requires_grad=True)
 
-        opt1 = torch.optim.Adam([beta, d_scale, d_trans], lr=0.04)
+        opt1 = torch.optim.Adam([beta, expr, d_scale, d_trans], lr=0.04)
         for _ in range(75):
             opt1.zero_grad()
-            verts = v_tpl_t + torch.einsum("ijk,k->ij", shapedirs_t, beta)
+            verts = (
+                v_tpl_t
+                + torch.einsum("ijk,k->ij", shapedirs_t, beta)
+                + torch.einsum("ijk,k->ij", exprdirs_t, expr)
+            )
             pred_lm = verts[lm_idx_t]
             target_lm = lm_obs_t * d_scale + d_trans[None, :]
             loss_lm = torch.mean(lm_w_t * (pred_lm - target_lm) ** 2)
@@ -343,19 +350,24 @@ class KatanReconstructor:
             # Robust Huber-like clamp (ignore background outliers > 18 mm)
             loss_chamfer = torch.mean(torch.clamp(min_d, max=0.018) ** 2)
 
-            loss_reg = 8e-4 * torch.mean(beta ** 2)
+            loss_reg = 8e-4 * torch.mean(beta ** 2) + 2.5e-3 * torch.mean(expr ** 2)
             loss = 10.0 * loss_lm + 25.0 * loss_chamfer + loss_reg
             loss.backward()
             opt1.step()
             with torch.no_grad():
                 beta.clamp_(-3.0, 3.0)
+                expr.clamp_(-2.0, 2.0)
                 d_scale.clamp_(0.7, 1.4)
 
         with torch.no_grad():
             s_final = float(s0 * d_scale.item())
             r_final = r0
             t_final = t0 * d_scale.item() + d_trans.detach().cpu().numpy()
-            verts_stage1 = (v_tpl_t + torch.einsum("ijk,k->ij", shapedirs_t, beta)).detach()
+            verts_stage1 = (
+                v_tpl_t
+                + torch.einsum("ijk,k->ij", shapedirs_t, beta)
+                + torch.einsum("ijk,k->ij", exprdirs_t, expr)
+            ).detach()
             dense_final_t = (dense_t * d_scale + d_trans[None, :]).detach()
             lm_final_t = (lm_obs_t * d_scale + d_trans[None, :]).detach()
 
@@ -386,7 +398,7 @@ class KatanReconstructor:
             loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
             loss_mag = torch.mean((offset * freedom) ** 2)
 
-            loss = 6.0 * loss_lm + 18.0 * loss_fit + 115.0 * loss_smooth + 1.4 * loss_mag
+            loss = 6.5 * loss_lm + 19.0 * loss_fit + 82.0 * loss_smooth + 1.1 * loss_mag
             loss.backward()
             opt2.step()
             with torch.no_grad():
@@ -435,9 +447,13 @@ class KatanReconstructor:
         tri_id_map = np.full((tex_size, tex_size), -1, dtype=np.int32)
 
         uv_px = uvs * (tex_size - 1)
-        for fi, tri in enumerate(faces):
+        # Painter's sort (innermost -> outermost radius from head center) so outer skin triangles
+        # always overwrite inner-ear/eyeball/mouth-cavity folds in Polar UV (zero dark speckles)
+        tri_centers = verts_m[faces].mean(axis=1)
+        tri_rad = np.linalg.norm(tri_centers - np.array([[0.0, -0.010, -0.010]]), axis=1)
+        for fi in np.argsort(tri_rad):
+            tri = faces[int(fi)]
             p_uv = uv_px[tri].astype(np.int32)
-            # Skip wrap-around triangles crossing the back seam (u jump > 0.45)
             if (uvs[tri, 0].max() - uvs[tri, 0].min()) > 0.45:
                 continue
             cv2.fillConvexPoly(tri_id_map, p_uv, int(fi))
@@ -555,8 +571,44 @@ class KatanReconstructor:
 
             ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
             K = intri_vggt[idx_cam]    # (3, 3) on 518x518 padded image
-            R_cam = ext[:3, :3]
-            t_cam = ext[:3, 3]
+            R_cam = ext[:3, :3].astype(np.float64)
+            t_cam = ext[:3, 3].astype(np.float64)
+
+            # Fine camera pose alignment via solvePnP + LM refinement (pixel-locks eyes/lips without touching mesh)
+            if abs(info.yaw_deg) < 55.0:
+                try:
+                    pnp_obj = []
+                    pnp_img = []
+                    for mp_i, fl_i, _ in MP_TO_FLAME_LANDMARKS:
+                        u_n, v_n = float(info.landmarks_2d[mp_i, 0]), float(info.landmarks_2d[mp_i, 1])
+                        if 0.02 < u_n < 0.98 and 0.02 < v_n < 0.98:
+                            pnp_obj.append(verts_vggt_world[fl_i])
+                            pnp_img.append([u_n * (meta["size"] - 1), v_n * (meta["size"] - 1)])
+                    if len(pnp_obj) >= 8:
+                        obj_arr = np.asarray(pnp_obj, dtype=np.float64)
+                        img_arr = np.asarray(pnp_img, dtype=np.float64)
+                        K64 = K.astype(np.float64)
+                        rvec0, _ = cv2.Rodrigues(R_cam)
+                        tvec0 = t_cam.reshape(3, 1).copy()
+                        proj0, _ = cv2.projectPoints(obj_arr, rvec0, tvec0, K64, None)
+                        err0 = float(np.sqrt(np.mean(np.sum((proj0.reshape(-1, 2) - img_arr) ** 2, axis=1))))
+                        ok_pnp, rvec1, tvec1 = cv2.solvePnP(
+                            obj_arr, img_arr, K64, None,
+                            rvec=rvec0.copy(), tvec=tvec0.copy(),
+                            useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+                        )
+                        if ok_pnp:
+                            rvec1, tvec1 = cv2.solvePnPRefineLM(obj_arr, img_arr, K64, None, rvec1, tvec1)
+                            proj1, _ = cv2.projectPoints(obj_arr, rvec1, tvec1, K64, None)
+                            err1 = float(np.sqrt(np.mean(np.sum((proj1.reshape(-1, 2) - img_arr) ** 2, axis=1))))
+                            R1, _ = cv2.Rodrigues(rvec1)
+                            t1_vec = tvec1.reshape(3)
+                            rot_deg = float(np.degrees(np.arccos(np.clip((np.trace(R_cam.T @ R1) - 1.0) * 0.5, -1.0, 1.0))))
+                            t_rel = float(np.linalg.norm(t1_vec - t_cam) / max(np.linalg.norm(t_cam), 1e-4))
+                            if err1 < err0 * 0.98 and rot_deg < 12.0 and t_rel < 0.18:
+                                R_cam, t_cam = R1, t1_vec
+                except Exception:
+                    pass
 
             # Camera center in FLAME space: C_vggt = -R_cam.T @ t_cam
             cam_center_vggt = -R_cam.T @ t_cam
@@ -623,7 +675,7 @@ class KatanReconstructor:
             not_occluded = occ_w > 0.02
 
             is_frontal = abs(info.yaw_deg) < 16.0
-            cos_min = np.where(el_smooth > 0.15, 0.16, 0.28) if is_frontal else 0.28
+            cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.28
             valid = (
                 (cos_theta > cos_min)
                 & (z_cam > 0.05)
@@ -672,8 +724,8 @@ class KatanReconstructor:
             # Smooth high-exponent view weighting + strict single-shot frontal lock on eyes/lips
             frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
             video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
-            eff_cos = np.maximum(cos_theta[valid], 0.25 * el_smooth[valid]) if is_frontal else np.maximum(cos_theta[valid], 0.0)
-            w = (eff_cos ** 4.8) * frontal_boost * video_factor * hull_w[valid] * collar_w[valid] * occ_w[valid]
+            eff_cos = np.maximum(cos_theta[valid], 0.45 * el_smooth[valid]) if is_frontal else np.maximum(cos_theta[valid], 0.0)
+            w = (eff_cos ** 2.6) * frontal_boost * video_factor * hull_w[valid] * collar_w[valid] * occ_w[valid]
             if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
                 w *= 1.0 - 0.99 * el_smooth[valid] * ref_valid_mask[valid].astype(np.float64)
             accum_rgb[valid] += sampled_rgb * w[:, None]
@@ -712,11 +764,57 @@ class KatanReconstructor:
         extrap_rgb = tex[nearest_y, nearest_x]
         extrap_smooth = cv2.GaussianBlur(extrap_rgb, (121, 121), 0).astype(np.float32)
 
-        # Keep skin_median across cheek/ear/neck band, blending hair_tone ONLY on upper scalp (y < 0.24)
-        y_norm = np.linspace(0.0, 1.0, tex_size, dtype=np.float32)[:, None, None]
-        hair_factor = np.clip((0.24 - y_norm) / 0.12, 0.0, 1.0)
-        skin_bg = np.clip(skin_median.astype(np.float32) * 0.90, 85, 232)
+        # Sample real upper-forehead hair color safely from primary frontal photo (with warm-brown fallback)
         hair_tone = np.clip(skin_median.astype(np.float32) * 0.34, 28, 72)
+        try:
+            ref_idx = cam_order[0]
+            ref_info = sq_analyses[ref_idx]
+            if ref_info.ok and ref_info.landmarks_2d is not None and abs(ref_info.yaw_deg) < 20.0:
+                ref_bgr = orig_bgr_list[ref_idx]
+                ref_meta = sq_metas[ref_idx]
+                rh, rw = ref_bgr.shape[:2]
+                lms_r = ref_info.landmarks_2d * ref_meta["size"]
+                lms_r_hd = np.stack([
+                    lms_r[:, 0] / ref_meta["scale"] - ref_meta["left"],
+                    lms_r[:, 1] / ref_meta["scale"] - ref_meta["top"],
+                ], axis=1)
+                fx0, fx1 = float(lms_r_hd[:, 0].min()), float(lms_r_hd[:, 0].max())
+                fy0, fy1 = float(lms_r_hd[:, 1].min()), float(lms_r_hd[:, 1].max())
+                fw_r, fh_r = max(20.0, fx1 - fx0), max(20.0, fy1 - fy0)
+                hy0 = max(0, int(fy0 - fh_r * 0.16))
+                hy1 = max(hy0 + 4, int(fy0 - fh_r * 0.02))
+                hx0 = max(0, int(fx0 + fw_r * 0.25))
+                hx1 = min(rw, int(fx1 - fw_r * 0.25))
+                if hy1 > hy0 and hx1 > hx0:
+                    crop_rgb = ref_bgr[hy0:hy1, hx0:hx1, ::-1].reshape(-1, 3).astype(np.float32)
+                    skin_lum = float(skin_median.mean())
+                    lum = crop_rgb.mean(axis=1)
+                    # Accept only darker-than-skin natural hair tones (reject green/blue wall background)
+                    nat = (lum < skin_lum * 0.72) & (lum > 14.0) & (crop_rgb[:, 0] >= crop_rgb[:, 1] - 8.0)
+                    if int(np.sum(nat)) > 60:
+                        hair_tone = np.clip(np.median(crop_rgb[nat], axis=0), 22, 105)
+        except Exception:
+            pass
+
+        # Sample real lower-cheek / chin neck tone
+        neck_pts_mask = hit & (pts_uv[:, 1] < -0.045) & (pts_uv[:, 1] > -0.088)
+        if int(np.sum(neck_pts_mask)) > 100:
+            neck_med = np.median(tex[ys[neck_pts_mask], xs[neck_pts_mask]], axis=0).astype(np.float32)
+            skin_bg = np.clip(0.55 * neck_med + 0.45 * skin_median.astype(np.float32) * 0.92, 80, 232)
+        else:
+            skin_bg = np.clip(skin_median.astype(np.float32) * 0.90, 85, 232)
+
+        # Build 3D-height & depth maps in Polar UV space so scalp/back-of-head hair & neck map accurately
+        y3d_map = np.full((tex_size, tex_size), -0.02, dtype=np.float32)
+        z3d_map = np.full((tex_size, tex_size), -0.05, dtype=np.float32)
+        y3d_map[ys, xs] = pts_uv[:, 1].astype(np.float32)
+        z3d_map[ys, xs] = pts_uv[:, 2].astype(np.float32)
+        y3d_map = cv2.GaussianBlur(y3d_map, (25, 25), 0)
+        z3d_map = cv2.GaussianBlur(z3d_map, (25, 25), 0)
+
+        top_hair = np.clip((y3d_map - 0.042) / 0.038, 0.0, 1.0)
+        back_hair = np.clip((-z3d_map - 0.015) / 0.040, 0.0, 1.0) * np.clip((y3d_map + 0.042) / 0.045, 0.0, 1.0)
+        hair_factor = np.clip(np.maximum(top_hair, back_hair), 0.0, 1.0)[..., None]
         bg = (hair_tone[None, None, :] * hair_factor + skin_bg[None, None, :] * (1.0 - hair_factor)).astype(np.float32)
 
         # Smooth bridge (~34px) directly into clean head/neck/scalp gradient
