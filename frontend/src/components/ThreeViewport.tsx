@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { CAMERA_PRESETS, ORDERED_VIEW_IDS } from '../config/noseTools';
 import { buildMeasurementOverlay, computeAnatomicalMetrics } from '../three/measurements';
 import { loadHeadPairFromResult, type LoadedHeadPair } from '../three/modelLoader';
@@ -52,23 +53,23 @@ interface OverlaySnapshot {
 }
 
 function addClinicalLights(scene: THREE.Scene): void {
-  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.98);
+  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.52);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.55);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.12);
   keyLight.position.set(1.3, 1.5, 2.2);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.62);
+  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.4);
   fillLight.position.set(-1.6, 0.35, 1.55);
   scene.add(fillLight);
 
   // Soft lower bounce light illuminates nostrils, columella & subnasale in Alt (Basal) view
-  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.38);
+  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.3);
   basalFill.position.set(0.0, -1.6, 1.7);
   scene.add(basalFill);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.5);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.42);
   rimLight.position.set(0, 1.4, -2.0);
   scene.add(rimLight);
 }
@@ -175,12 +176,19 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     renderer.domElement.className = 'three-canvas';
     container.appendChild(renderer.domElement);
 
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const studioEnvTex = pmrem.fromScene(roomEnv, 0.04).texture;
+    roomEnv.dispose();
+
     const beforeScene = new THREE.Scene();
     beforeScene.background = new THREE.Color('#eef2f6');
+    beforeScene.environment = studioEnvTex;
     addClinicalLights(beforeScene);
 
     const afterScene = new THREE.Scene();
     afterScene.background = new THREE.Color('#eef2f6');
+    afterScene.environment = studioEnvTex;
     addClinicalLights(afterScene);
 
     const camera = new THREE.PerspectiveCamera(32, 1, 0.01, 50);
@@ -402,6 +410,8 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
       resizeObs.disconnect();
       controls.removeEventListener('start', handleControlStart);
       controls.dispose();
+      studioEnvTex.dispose();
+      pmrem.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

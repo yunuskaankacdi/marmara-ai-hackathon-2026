@@ -155,11 +155,15 @@ export function buildIndexedFlameGroup(meshJson: IndexedFlameMeshJson): THREE.Gr
   geometry.setIndex(new THREE.BufferAttribute(indexArray, 1));
   geometry.computeVertexNormals();
 
-  const material = new THREE.MeshStandardMaterial({
+  const material = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color('#e3b89c'),
-    roughness: 0.72,
-    metalness: 0.02,
-    envMapIntensity: 0.35,
+    roughness: 0.74,
+    metalness: 0.0,
+    envMapIntensity: 0.34,
+    sheen: 0.22,
+    sheenRoughness: 0.85,
+    sheenColor: new THREE.Color('#ffe5d6'),
+    clearcoat: 0.0,
   });
 
   const mesh = new THREE.Mesh(geometry, material);

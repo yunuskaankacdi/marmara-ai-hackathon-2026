@@ -26,6 +26,16 @@ export async function exportGroupAsGlb(
   const exporter = new GLTFExporter();
   const exportRoot = group.clone(true);
 
+  const neckCaps: THREE.Object3D[] = [];
+  exportRoot.traverse((child) => {
+    if (child.userData?.isNeckCap) {
+      neckCaps.push(child);
+    }
+  });
+  for (const cap of neckCaps) {
+    cap.parent?.remove(cap);
+  }
+
   if (stripVertexColors) {
     exportRoot.traverse((child) => {
       if (child instanceof THREE.Mesh) {
@@ -113,7 +123,7 @@ export async function exportGroupAsObjWithTexture(
 
   const meshes: THREE.Mesh[] = [];
   group.traverse((child) => {
-    if (child instanceof THREE.Mesh && child.geometry) {
+    if (child instanceof THREE.Mesh && child.geometry && !child.userData?.isNeckCap) {
       meshes.push(child);
     }
   });

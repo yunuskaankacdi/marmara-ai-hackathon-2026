@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { jsPDF } from 'jspdf';
 import {
   CAMERA_PRESETS,
@@ -35,22 +36,22 @@ function positionCameraForView(
 }
 
 function setupClinicalLighting(scene: THREE.Scene): void {
-  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.98);
+  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.52);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.55);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.12);
   keyLight.position.set(1.3, 1.5, 2.2);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.62);
+  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.4);
   fillLight.position.set(-1.6, 0.35, 1.55);
   scene.add(fillLight);
 
-  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.38);
+  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.3);
   basalFill.position.set(0.0, -1.6, 1.7);
   scene.add(basalFill);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.5);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.42);
   rimLight.position.set(0, 1.4, -2.0);
   scene.add(rimLight);
 }
@@ -89,14 +90,21 @@ export async function generateSixViewPaftaCanvas(params: {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
 
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const roomEnv = new RoomEnvironment();
+  const studioEnvTex = pmrem.fromScene(roomEnv, 0.04).texture;
+  roomEnv.dispose();
+
   const sceneBefore = new THREE.Scene();
   sceneBefore.background = new THREE.Color('#f1f5f9');
+  sceneBefore.environment = studioEnvTex;
   setupClinicalLighting(sceneBefore);
   const beforeClone = beforeGroup.clone(true);
   sceneBefore.add(beforeClone);
 
   const sceneAfter = new THREE.Scene();
   sceneAfter.background = new THREE.Color('#f1f5f9');
+  sceneAfter.environment = studioEnvTex;
   setupClinicalLighting(sceneAfter);
   const afterClone = afterGroup.clone(true);
   sceneAfter.add(afterClone);
@@ -191,6 +199,8 @@ export async function generateSixViewPaftaCanvas(params: {
     ctx.fillText('SONRASI', cx + 408, cy + 527);
   }
 
+  studioEnvTex.dispose();
+  pmrem.dispose();
   renderer.dispose();
 
   // Footer summary box
