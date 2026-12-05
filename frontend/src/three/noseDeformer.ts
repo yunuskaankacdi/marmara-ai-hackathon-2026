@@ -167,8 +167,8 @@ export class NoseDeformer {
 
     const midXMm = this.midlineX * this.unitScaleMm;
 
-    // Quick bounding cull in mm so back-of-head vertices cost ~0ns
-    if (zMm < subZ - 35 || Math.abs(xMm - midXMm) > 45 || yMm > selY + 28 || yMm < subY - 26) {
+    // Quick bounding cull in mm (covers philtrum/upper-lip and perialar cheek tension zone)
+    if (zMm < subZ - 40 || Math.abs(xMm - midXMm) > 56 || yMm > selY + 30 || yMm < subY - 34) {
       return [0, 0, 0];
     }
 
@@ -316,6 +316,30 @@ export class NoseDeformer {
       dxMm -= this.dorsalNormal.x * values.supratip_break * w;
       dyMm -= this.dorsalNormal.y * values.supratip_break * w;
       dzMm -= this.dorsalNormal.z * values.supratip_break * w;
+    }
+
+    // 13. Soft-tissue Perialar Cheek & Upper-Lip (Philtrum) Biomechanical Coupling
+    // Real rhinoplasty shifts adjacent philtrum/lip and nasolabial cheek tissue smoothly
+    const lipY = subY - 7.5;
+    const lipZ = subZ - 1.0;
+    const dLip = Math.hypot((xMm - midXMm) * 0.85, (yMm - lipY) * 1.15, zMm - lipZ);
+    const wLip = wendlandOrGaussian(dLip, 11.5, 24);
+    if (wLip > 1e-4) {
+      const tipLiftMm = (values.tip_rotation / 15.0) * 2.4;
+      const lipPullY = tipLiftMm * 0.28 + values.columella_show * 0.16 - values.nose_length * 0.14;
+      const lipPullZ = values.tip_projection * 0.18 + tipLiftMm * 0.08;
+      dyMm += lipPullY * wLip;
+      dzMm += lipPullZ * wLip;
+    }
+
+    const dCheekL = Math.hypot(xMm - (alarLX + 8), yMm - (alarLY + 2), zMm - (alarLZ - 3));
+    const dCheekR = Math.hypot(xMm - (alarRX - 8), yMm - (alarRY + 2), zMm - (alarRZ - 3));
+    const wCheekL = wendlandOrGaussian(dCheekL, 12.5, 27);
+    const wCheekR = wendlandOrGaussian(dCheekR, 12.5, 27);
+    if (wCheekL > 1e-4 || wCheekR > 1e-4) {
+      const lateralPull = values.alar_base_width * 0.18 + values.nostril_flare * 0.14 + values.dorsum_width * 0.10;
+      dxMm += (wCheekL - wCheekR) * lateralPull;
+      dzMm -= (wCheekL + wCheekR) * Math.abs(lateralPull) * 0.12;
     }
 
     // Safety clamp against extreme compound stretching (> 11mm)

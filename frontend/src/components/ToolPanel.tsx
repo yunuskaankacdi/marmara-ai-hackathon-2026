@@ -220,55 +220,112 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
         </div>
 
         {beforeMetrics && afterMetrics && (
-          <div className="tool-group">
-            <button
-              type="button"
-              className="tool-group-collapse"
-              onClick={() => setShowMetricsTable((v) => !v)}
-            >
-              <span>Canlı Anatomik Ölçümler</span>
-              {showMetricsTable ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-            </button>
-            {showMetricsTable && (
-              <div className="metrics-table">
-                <div className="metric-row head">
-                  <span>Ölçüm</span>
-                  <span>Önce</span>
-                  <span>Sonra</span>
+          <>
+            <div className="tool-group">
+              <button
+                type="button"
+                className="tool-group-collapse"
+                onClick={() => setShowMetricsTable((v) => !v)}
+              >
+                <span>Canlı Anatomik Ölçümler</span>
+                {showMetricsTable ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </button>
+              {showMetricsTable && (
+                <div className="metrics-table">
+                  <div className="metric-row head">
+                    <span>Ölçüm</span>
+                    <span>Önce</span>
+                    <span>Sonra</span>
+                  </div>
+                  <div className="metric-row">
+                    <span>Alın–Burun Açısı</span>
+                    <span>{beforeMetrics.nasofrontalAngleDeg}°</span>
+                    <strong>{afterMetrics.nasofrontalAngleDeg}°</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span>Burun–Dudak Açısı</span>
+                    <span>{beforeMetrics.nasolabialAngleDeg}°</span>
+                    <strong>{afterMetrics.nasolabialAngleDeg}°</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span>Burun Ucu Çıkıklığı</span>
+                    <span>{beforeMetrics.tipProjectionMm} mm</span>
+                    <strong>{afterMetrics.tipProjectionMm} mm</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span>Burun Uzunluğu</span>
+                    <span>{beforeMetrics.noseLengthMm} mm</span>
+                    <strong>{afterMetrics.noseLengthMm} mm</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span>Kanat Tabanı Genişliği</span>
+                    <span>{beforeMetrics.alarBaseWidthMm} mm</span>
+                    <strong>{afterMetrics.alarBaseWidthMm} mm</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span>Burun Sırtı Genişliği</span>
+                    <span>{beforeMetrics.dorsumWidthMm} mm</span>
+                    <strong>{afterMetrics.dorsumWidthMm} mm</strong>
+                  </div>
                 </div>
-                <div className="metric-row">
-                  <span>Alın–Burun Açısı</span>
-                  <span>{beforeMetrics.nasofrontalAngleDeg}°</span>
-                  <strong>{afterMetrics.nasofrontalAngleDeg}°</strong>
+              )}
+            </div>
+
+            {(() => {
+              const lipTensionScore =
+                Math.abs(values.tip_rotation) / 15 * 0.45 +
+                Math.abs(values.tip_projection) / 4 * 0.35 +
+                Math.abs(values.nose_length) / 5 * 0.2;
+              const cheekTensionScore =
+                Math.abs(values.alar_base_width) / 4 * 0.5 +
+                Math.abs(values.nostril_flare) / 2 * 0.3 +
+                Math.abs(values.dorsum_width) / 2 * 0.2;
+              const goodeRatio = afterMetrics.noseLengthMm > 1
+                ? afterMetrics.tipProjectionMm / afterMetrics.noseLengthMm
+                : 0;
+              const nlOk = afterMetrics.nasolabialAngleDeg >= 90 && afterMetrics.nasolabialAngleDeg <= 110;
+              const nfOk = afterMetrics.nasofrontalAngleDeg >= 115 && afterMetrics.nasofrontalAngleDeg <= 135;
+
+              const tensionBadge = (score: number) => {
+                if (score >= 0.65) return { text: 'Yüksek Gerilme', cls: 'warn' };
+                if (score >= 0.3) return { text: 'Orta Gerilme', cls: 'mid' };
+                return { text: 'Doğal / Düşük', cls: 'ok' };
+              };
+              const lipStatus = tensionBadge(lipTensionScore);
+              const cheekStatus = tensionBadge(cheekTensionScore);
+
+              return (
+                <div className="tool-group">
+                  <div className="tool-group-label">
+                    <span>Estetisyen Klinik &amp; Doku Analizi</span>
+                    <span className="badge-extra">Çeper Uyumu</span>
+                  </div>
+                  <div className="clinical-card">
+                    <div className="clinical-row">
+                      <span>Üst Dudak / Filtrum Çeperi</span>
+                      <span className={`clinical-pill ${lipStatus.cls}`}>{lipStatus.text}</span>
+                    </div>
+                    <div className="clinical-row">
+                      <span>Perialar / Yanak Çeperi</span>
+                      <span className={`clinical-pill ${cheekStatus.cls}`}>{cheekStatus.text}</span>
+                    </div>
+                    <div className="clinical-row">
+                      <span>Goode Oranı (İdeal 0.52–0.62)</span>
+                      <span className={`clinical-pill ${goodeRatio >= 0.48 && goodeRatio <= 0.66 ? 'ok' : 'warn'}`}>
+                        {goodeRatio.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="clinical-row">
+                      <span>Nasolabial &amp; Alın Açısı</span>
+                      <span className={`clinical-pill ${nlOk && nfOk ? 'ok' : 'mid'}`}>
+                        {nlOk && nfOk ? 'Klinik İdeal Aralık' : 'Sınır / Cerrahi Dikkat'}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="metric-row">
-                  <span>Burun–Dudak Açısı</span>
-                  <span>{beforeMetrics.nasolabialAngleDeg}°</span>
-                  <strong>{afterMetrics.nasolabialAngleDeg}°</strong>
-                </div>
-                <div className="metric-row">
-                  <span>Burun Ucu Çıkıklığı</span>
-                  <span>{beforeMetrics.tipProjectionMm} mm</span>
-                  <strong>{afterMetrics.tipProjectionMm} mm</strong>
-                </div>
-                <div className="metric-row">
-                  <span>Burun Uzunluğu</span>
-                  <span>{beforeMetrics.noseLengthMm} mm</span>
-                  <strong>{afterMetrics.noseLengthMm} mm</strong>
-                </div>
-                <div className="metric-row">
-                  <span>Kanat Tabanı Genişliği</span>
-                  <span>{beforeMetrics.alarBaseWidthMm} mm</span>
-                  <strong>{afterMetrics.alarBaseWidthMm} mm</strong>
-                </div>
-                <div className="metric-row">
-                  <span>Burun Sırtı Genişliği</span>
-                  <span>{beforeMetrics.dorsumWidthMm} mm</span>
-                  <strong>{afterMetrics.dorsumWidthMm} mm</strong>
-                </div>
-              </div>
-            )}
-          </div>
+              );
+            })()}
+          </>
         )}
       </div>
     </aside>
