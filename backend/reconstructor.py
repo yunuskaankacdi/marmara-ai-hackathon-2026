@@ -583,7 +583,7 @@ class KatanReconstructor:
                 lms_sq[:, 1] / meta["scale"] - meta["top"],
             ], axis=1)
 
-            # Prefer direct FLAME -> HD image solvePnP (SOLVEPNP_SQPNP + LM) so turning-head VGGT drift never shifts eyes/lips
+            # Direct FLAME -> HD image solvePnP (SOLVEPNP_SQPNP + LM) eliminates turning-head VGGT drift
             use_flame_pnp = False
             R_fl = np.eye(3, dtype=np.float64)
             t_fl = np.zeros(3, dtype=np.float64)
@@ -612,11 +612,12 @@ class KatanReconstructor:
                         if ok_pnp:
                             rvec_fl, tvec_fl = cv2.solvePnPRefineLM(obj_arr, img_arr, K_hd, None, rvec_fl, tvec_fl)
                             proj_fl, _ = cv2.projectPoints(obj_arr, rvec_fl, tvec_fl, K_hd, None)
-                            err_px = float(np.sqrt(np.mean(np.sum((proj_fl.reshape(-1, 2) - img_arr) ** 2, axis=1))))
-                            if err_px < 18.0 and float(tvec_fl.ravel()[2]) > 0.05:
+                            err_hd = float(np.sqrt(np.mean(np.sum((proj_fl.reshape(-1, 2) - img_arr) ** 2, axis=1))))
+                            if err_hd <= max(18.0, min(ow, oh) * 0.025) and float(tvec_fl[2, 0]) > 0.12:
                                 R_fl, _ = cv2.Rodrigues(rvec_fl)
                                 t_fl = tvec_fl.reshape(3)
-                                use_flame_pnp = True
+                                if np.all(np.isfinite(R_fl)) and np.all(np.isfinite(t_fl)):
+                                    use_flame_pnp = True
                 except Exception:
                     use_flame_pnp = False
 
@@ -628,9 +629,10 @@ class KatanReconstructor:
 
                 p_cam = (pts_uv @ R_fl.T) + t_fl[None, :]
                 z_cam = p_cam[:, 2]
-                proj_hd = p_cam @ K_hd.T
-                u_hd = proj_hd[:, 0] / np.maximum(z_cam, 1e-6)
-                v_hd = proj_hd[:, 1] / np.maximum(z_cam, 1e-6)
+                proj = p_cam @ K_hd.T
+                u_hd = proj[:, 0] / np.maximum(z_cam, 1e-6)
+                v_hd = proj[:, 1] / np.maximum(z_cam, 1e-6)
+
                 u_sq = (u_hd + meta["left"]) * meta["scale"]
                 v_sq = (v_hd + meta["top"]) * meta["scale"]
 
