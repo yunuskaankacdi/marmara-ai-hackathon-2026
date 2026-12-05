@@ -161,17 +161,17 @@ class MediaQualityInspector:
             analyses[slot] = analysis
 
             if not analysis.ok:
-                # Extreme profile (±90°), bottom (basal), or extra hair/top views may fail MediaPipe; warn instead of blocking
+                # Extreme profile (±90°), bottom (basal), or extra hair/top views do not require MediaPipe landmarks
                 is_optional_angle = (
                     slot.startswith("profile_")
                     or slot == "bottom"
                     or slot.startswith("extra_")
                 )
-                level = "warning" if is_optional_angle else "error"
-                issues.append(ValidationIssue(slot, level, f"{label} içinde yüz net tespit edilemedi. Aydınlık ve tam kadraj çekim deneyin."))
+                if not is_optional_angle:
+                    issues.append(ValidationIssue(slot, "error", f"{label} içinde yüz net tespit edilemedi. Aydınlık ve tam kadraj çekim deneyin."))
                 continue
 
-            if analysis.blur_score < 28.0:
+            if analysis.blur_score < 28.0 and slot != "bottom" and not slot.startswith("extra_"):
                 issues.append(ValidationIssue(slot, "warning", f"{label} biraz bulanık görünüyor; daha net bir kare önerilir."))
 
             if analysis.brightness < 45.0:

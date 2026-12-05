@@ -597,7 +597,7 @@ class KatanReconstructor:
     hull_crown_i = np.round(hull_crown).astype(np.int32)
 
     hull_temples = hull_ds.copy().astype(np.float32)
-    hull_temples[:, 0, 0] = cx_ds + (hull_temples[:, 0, 0] - cx_ds) * 1.15
+    hull_temples[:, 0, 0] = cx_ds + (hull_temples[:, 0, 0] - cx_ds) * 1.32
     hull_temples[:, 0, 1] = np.maximum(
         0.0, hull_temples[:, 0, 1] - max(3, int((fh * 0.22) / ds))
     )
@@ -702,11 +702,9 @@ class KatanReconstructor:
     tri_id_map = np.full((tex_size, tex_size), -1, dtype=np.int32)
 
     uv_px = uvs * (tex_size - 1)
+    # Sort back-to-front (+Z) so rear-head triangles (z=-0.13) never overwrite right-cheek UV
     tri_centers = verts_m[faces].mean(axis=1)
-    tri_rad = np.linalg.norm(
-        tri_centers - np.array([[0.0, -0.010, -0.010]]), axis=1
-    )
-    for fi in np.argsort(tri_rad):
+    for fi in np.argsort(tri_centers[:, 2]):
       tri = faces[int(fi)]
       p_uv = uv_px[tri].astype(np.int32)
       if (uvs[tri, 0].max() - uvs[tri, 0].min()) > 0.45:
@@ -821,12 +819,7 @@ class KatanReconstructor:
           and i < len(slot_names)
           and slot_names[i] == "bottom"
       )
-      ext_i = extri_vggt[i]
-      R_i = ext_i[:3, :3].astype(np.float64)
-      t_i = ext_i[:3, 3].astype(np.float64)
-      cam_fl_i = s_align * (r_align @ (-R_i.T @ t_i)) + t_align
-      by_pitch = float(cam_fl_i[1]) < float(nostril_ctr[1] - 0.045)
-      is_bottom_view_flags.append(bool(by_slot or by_pitch))
+      is_bottom_view_flags.append(bool(by_slot))
 
     still_cutoff = (
         len(orig_bgr_list) if num_still_views is None else num_still_views
@@ -864,8 +857,8 @@ class KatanReconstructor:
       is_bottom = is_bottom_view_flags[idx_cam]
       has_lms = bool(info.ok and info.landmarks_2d is not None)
 
-      if not has_lms and not is_bottom:
-        continue
+      is_profile_no_lms = (not has_lms) and (not is_bottom)
+      # Allow VGGT-aligned ±90° profile photos even when MediaPipe fails on single-eye views
 
       oh, ow = bgr.shape[:2]
       lms_hd_float: Optional[np.ndarray] = None
@@ -939,32 +932,6 @@ class KatanReconstructor:
                 t_fl = tvec_fl.reshape(3)
                 if np.all(np.isfinite(R_fl)) and np.all(np.isfinite(t_fl)):
                   use_flame_pnp = True
-                  if ref_rgb_full is None and len(rigid_mp_to_flame) < 25:
-                    used_mps = {mp_k for mp_k, _ in rigid_mp_to_flame}
-                    front_v_3d = verts_m[front_skin_v_idx]
-                    front_proj, _ = cv2.projectPoints(
-                        front_v_3d, rvec_fl, tvec_fl, K_hd, None
-                    )
-                    front_uv_2d = front_proj.reshape(-1, 2)
-                    tol_px = max(4.5, min(ow, oh) * 0.007)
-                    for mp_extra in RIGID_EXTRA_MP_INDICES:
-                      if mp_extra in used_mps:
-                        continue
-                      u_e, v_e = float(info.landmarks_2d[mp_extra, 0]), float(
-                          info.landmarks_2d[mp_extra, 1]
-                      )
-                      if not (0.03 < u_e < 0.97 and 0.03 < v_e < 0.97):
-                        continue
-                      target_2d = lms_hd_float[mp_extra]
-                      d2 = np.linalg.norm(
-                          front_uv_2d - target_2d[None, :], axis=1
-                      )
-                      best_k = int(np.argmin(d2))
-                      if float(d2[best_k]) <= tol_px:
-                        rigid_mp_to_flame.append(
-                            (mp_extra, int(front_skin_v_idx[best_k]))
-                        )
-                        used_mps.add(mp_extra)
         except Exception:
           use_flame_pnp = False
 
@@ -1047,6 +1014,11 @@ class KatanReconstructor:
         iv_ds = np.clip(np.round(v_hd / ds).astype(np.int32), 0, dh - 1)
         hull_w = hull_weight_ds[iv_ds, iu_ds]
         inside_face_hull = valid_head_ds[iv_ds, iu_ds] & (hull_w > 0.02)
+      elif is_profile_no_lms:
+        # Lateral/temple/ear skin only (never touch eyes/nose/mouth center) via VGGT camera pose
+        lateral_zone = (np.abs(pts_uv[:, 0]) > 0.028) & (el_smooth < 0.08)
+        hull_w = np.clip((np.abs(pts_uv[:, 0]) - 0.028) / 0.025, 0.0, 1.0)
+        inside_face_hull = lateral_zone & (cos_theta > 0.32)
       else:
         nostril_zone = (
             (d_nostril < 1.35)
@@ -1057,9 +1029,7 @@ class KatanReconstructor:
         hull_w = hull_w * hull_w * (3.0 - 2.0 * hull_w)
         inside_face_hull = nostril_zone & (hull_w > 0.02)
 
-      above_collar = (pts_uv[:, 1] > -0.095) & (
-          (pts_uv[:, 2] > -0.038) | (pts_uv[:, 1] > 0.010)
-      )
+      above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.032)
 
       depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
       np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
@@ -1068,7 +1038,7 @@ class KatanReconstructor:
       iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
       iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
       occ_w = np.clip(
-          (depth_min[iv_sq, iu_sq] + 0.0025 - z_cam) / 0.002, 0.0, 1.0
+          (depth_min[iv_sq, iu_sq] + 0.0075 - z_cam) / 0.005, 0.0, 1.0
       )
       not_occluded = occ_w > 0.02
 
