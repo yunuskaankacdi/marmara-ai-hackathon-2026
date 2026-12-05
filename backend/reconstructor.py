@@ -46,6 +46,74 @@ MP_TO_FLAME_LANDMARKS: List[Tuple[int, int, float]] = [
     (152, 3414, 1.2),  # chin bottom
 ]
 
+# Verified rigid anatomical landmarks (excludes moving eyelids and lips) for SQPnP
+RIGID_BASE_LANDMARKS: List[Tuple[int, int]] = [
+    (1, 3564),  # pronasale (nose tip)
+    (197, 3548),  # rhinion / mid nasal dorsum
+    (168, 3553),  # sellion / bridge root
+    (9, 3704),  # glabella
+    (2, 3552),  # subnasale
+    (94, 3571),  # columella base
+    (358, 1611),  # left alar crease
+    (129, 2744),  # right alar crease
+    (331, 3831),  # left alar wing
+    (102, 3627),  # right alar wing
+    (263, 1033),  # left lateral canthus (orbital bone)
+    (33, 2382),  # right lateral canthus (orbital bone)
+    (362, 2119),  # left medial canthus (nasal bone)
+    (133, 3146),  # right medial canthus (nasal bone)
+    (152, 3414),  # chin bottom (menton)
+]
+
+# Additional rigid skeletal MediaPipe indices (nose dorsum, brow, malar, temple, jawline)
+# dynamically anchored onto fitted FLAME skin vertices from the primary frontal view
+RIGID_EXTRA_MP_INDICES: List[int] = [
+    6,
+    195,
+    5,
+    4,
+    275,
+    45,
+    281,
+    51,
+    363,
+    134,  # nasal dorsum & lateral walls
+    107,
+    66,
+    105,
+    63,
+    70,
+    336,
+    296,
+    334,
+    293,
+    300,  # supraorbital brow ridge
+    116,
+    123,
+    147,
+    213,
+    345,
+    352,
+    376,
+    433,  # zygomatic / malar cheekbones
+    127,
+    234,
+    356,
+    454,  # temporal / preauricular anchors
+    172,
+    136,
+    150,
+    149,
+    176,
+    148,
+    397,
+    365,
+    379,
+    378,
+    400,
+    377,  # mandibular jawline
+]
+
 
 def umeyama_similarity(
     src: np.ndarray, dst: np.ndarray
@@ -488,7 +556,118 @@ class KatanReconstructor:
     if dev == "cuda":
       torch.cuda.empty_cache()
 
-    return fitted_verts, s_final, r_final, t_final
+    return fitted_verts, s_final, r_final, t_final@staticmethod
+  def _build_hair_and_head_mask_hd(
+      bgr: np.ndarray,
+      lms_hd: np.ndarray,
+      skin_median_rgb: np.ndarray,
+      ds: int = 4,
+  ) -> Tuple[np.ndarray, np.ndarray]:
+    """Build soft head+hair envelope in HD space while filtering out flat wall backgrounds."""
+    oh, ow = bgr.shape[:2]
+    dw, dh = max(16, (ow + ds - 1) // ds), max(16, (oh + ds - 1) // ds)
+    fw = max(20, int(lms_hd[:, 0].max() - lms_hd[:, 0].min()))
+    fh = max(20, int(lms_hd[:, 1].max() - lms_hd[:, 1].min()))
+
+    hull = cv2.convexHull(lms_hd)
+    hull_ds = np.round(hull / ds).astype(np.int32)
+
+    # Core face polygon (always trusted skin/features)
+    face_core_ds = np.zeros((dh, dw), dtype=np.uint8)
+    cv2.fillConvexPoly(face_core_ds, hull_ds, 255)
+    core_up = hull_ds.copy()
+    core_up[:, :, 1] = np.maximum(0, core_up[:, :, 1] - max(2, int((fh * 0.06) / ds)))
+    cv2.fillConvexPoly(face_core_ds, core_up, 255)
+
+    # Expanded crown + temple envelope to capture real hair above forehead and on sides
+    cx_ds = float(lms_hd[:, 0].mean()) / ds
+    cy_ds = float(lms_hd[:, 1].mean()) / ds
+    crown_shift_ds = max(4, int((fh * 0.42) / ds))
+
+    hull_crown = hull_ds.copy().astype(np.float32)
+    upper_mask = hull_crown[:, 0, 1] < cy_ds
+    hull_crown[:, 0, 0] = cx_ds + (hull_crown[:, 0, 0] - cx_ds) * np.where(
+        upper_mask, 1.18, 1.04
+    )
+    hull_crown[upper_mask, 0, 1] = np.maximum(
+        0.0, hull_crown[upper_mask, 0, 1] - crown_shift_ds
+    )
+    hull_crown_i = np.round(hull_crown).astype(np.int32)
+
+    hull_temples = hull_ds.copy().astype(np.float32)
+    hull_temples[:, 0, 0] = cx_ds + (hull_temples[:, 0, 0] - cx_ds) * 1.15
+    hull_temples[:, 0, 1] = np.maximum(
+        0.0, hull_temples[:, 0, 1] - max(3, int((fh * 0.22) / ds))
+    )
+    hull_temples_i = np.round(hull_temples).astype(np.int32)
+
+    head_env_ds = face_core_ds.copy()
+    cv2.fillConvexPoly(head_env_ds, hull_crown_i, 255)
+    cv2.fillConvexPoly(head_env_ds, hull_temples_i, 255)
+
+    # Downsample image to classify hair vs background wall in the outer crown/temple ring
+    small_bgr = cv2.resize(bgr, (dw, dh), interpolation=cv2.INTER_AREA)
+    small_rgb = small_bgr[:, :, ::-1].astype(np.float32)
+    gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx * gx + gy * gy)
+
+    # Sample background wall colors from outer image border strips outside head envelope
+    border_mask = np.zeros((dh, dw), dtype=bool)
+    bx = max(2, dw // 12)
+    by = max(2, dh // 12)
+    border_mask[:by, :] = True
+    border_mask[:, :bx] = True
+    border_mask[:, -bx:] = True
+    border_mask &= head_env_ds == 0
+
+    hair_ring = (head_env_ds > 0) & (face_core_ds == 0)
+    keep_hair = np.zeros((dh, dw), dtype=np.float32)
+    if np.any(hair_ring):
+      if int(np.sum(border_mask)) >= 20:
+        bg_samples = small_rgb[border_mask]
+        step_bg = max(1, len(bg_samples) // 120)
+        bg_ref = bg_samples[::step_bg]
+        ring_rgb = small_rgb[hair_ring]
+        diff_bg = np.linalg.norm(
+            ring_rgb[:, None, :] - bg_ref[None, :, :], axis=2
+        )
+        min_bg_dist = diff_bg.min(axis=1)
+        ring_grad = grad_mag[hair_ring]
+
+        is_hair_px = (min_bg_dist > 28.0) | (
+            (min_bg_dist > 16.0) & (ring_grad > 14.0)
+        )
+        lum_ring = ring_rgb.mean(axis=1)
+        is_hair_px &= lum_ring < 238.0
+        keep_hair[hair_ring] = is_hair_px.astype(np.float32)
+      else:
+        ring_rgb = small_rgb[hair_ring]
+        lum_ring = ring_rgb.mean(axis=1)
+        skin_lum = float(skin_median_rgb.mean())
+        ring_grad = grad_mag[hair_ring]
+        is_hair_px = (lum_ring < skin_lum * 0.92) | (ring_grad > 12.0)
+        keep_hair[hair_ring] = is_hair_px.astype(np.float32)
+
+      keep_u8 = (keep_hair * 255).astype(np.uint8)
+      keep_u8 = cv2.morphologyEx(
+          keep_u8, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+      )
+      keep_u8 = cv2.morphologyEx(
+          keep_u8, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)
+      )
+      keep_hair = cv2.GaussianBlur(keep_u8.astype(np.float32) / 255.0, (7, 7), 0)
+
+    # Combine core face mask (feathering across temples) with validated hair envelope
+    dist_core = cv2.distanceTransform(face_core_ds, cv2.DIST_L2, 5)
+    feather_px = max(22.0, min(fw, fh) * 0.22 / ds)
+    core_w = np.clip(dist_core / feather_px, 0.0, 1.0)
+    core_w = core_w * core_w * (3.0 - 2.0 * core_w)
+
+    combined_w = np.clip(np.maximum(core_w, keep_hair * 0.92), 0.0, 1.0)
+    valid_head_mask = (face_core_ds > 0) | (keep_hair > 0.15)
+    return combined_w, valid_head_mask
 
   def _project_multiview_uv_texture(
       self,
@@ -505,9 +684,9 @@ class KatanReconstructor:
       t_align: np.ndarray,
       tex_size: int = 1536,
       num_still_views: Optional[int] = None,
+      slot_names: Optional[List[str]] = None,
   ) -> Image.Image:
     """Rasterize UV triangles and blend HD input photos by surface visibility angle."""
-    # Compute per-vertex normals in aligned FLAME space
     v0 = verts_m[faces[:, 0]]
     v1 = verts_m[faces[:, 1]]
     v2 = verts_m[faces[:, 2]]
@@ -518,14 +697,9 @@ class KatanReconstructor:
     np.add.at(vn, faces[:, 2], fn)
     vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-8)
 
-    # Rasterize 3D position and normal into UV map using OpenCV triangle filling + barycentric interp
-    pos_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
-    nrm_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     tri_id_map = np.full((tex_size, tex_size), -1, dtype=np.int32)
 
     uv_px = uvs * (tex_size - 1)
-    # Painter's sort (innermost -> outermost radius from head center) so outer skin triangles
-    # always overwrite inner-ear/eyeball/mouth-cavity folds in Polar UV (zero dark speckles)
     tri_centers = verts_m[faces].mean(axis=1)
     tri_rad = np.linalg.norm(
         tri_centers - np.array([[0.0, -0.010, -0.010]]), axis=1
@@ -541,7 +715,6 @@ class KatanReconstructor:
     f_ids = tri_id_map[ys, xs]
     tris_hit = faces[f_ids]
 
-    # Barycentric coordinates in UV space
     a = uv_px[tris_hit[:, 0]]
     b = uv_px[tris_hit[:, 1]]
     c = uv_px[tris_hit[:, 2]]
@@ -580,12 +753,9 @@ class KatanReconstructor:
     )
     nrms_uv /= np.maximum(np.linalg.norm(nrms_uv, axis=1, keepdims=True), 1e-8)
 
-    # Transform FLAME aligned points back into VGGT world space for exact camera projection:
-    # P_flame = s * (R @ P_vggt) + t  =>  P_vggt = (1/s) * R.T @ (P_flame - t)
     pts_vggt_world = ((pts_uv - t_align[None, :]) @ r_align) / s_align
     verts_vggt_world = ((verts_m - t_align[None, :]) @ r_align) / s_align
 
-    # Dense triangle-filled occlusion cloud in both VGGT world space and FLAME space
     tri_v_vggt = verts_vggt_world[faces]
     occ_pts_vggt = np.vstack([
         verts_vggt_world,
@@ -604,7 +774,6 @@ class KatanReconstructor:
     accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
     accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
-    # Dynamic subject-specific eye/brow, nostril-base & mouth centers from fitted FLAME indices
     eye_l_ctr = 0.5 * (verts_m[1033] + verts_m[2119]) + np.array(
         [0.0, 0.005, 0.0]
     )
@@ -623,7 +792,7 @@ class KatanReconstructor:
         axis=1,
     )
     d_nostril = np.linalg.norm(
-        (pts_uv - nostril_ctr[None, :]) / np.array([[0.022, 0.014, 0.022]]),
+        (pts_uv - nostril_ctr[None, :]) / np.array([[0.023, 0.015, 0.024]]),
         axis=1,
     )
     d_mouth = np.linalg.norm(
@@ -637,12 +806,26 @@ class KatanReconstructor:
         np.exp(-1.5 * (d_mouth**2)),
     ])
 
-    # Smooth continuous collar/jawline taper so texture fades softly instead of cutting a step
-    collar_w = np.clip((pts_uv[:, 1] + 0.095) / 0.028, 0.0, 1.0) * np.clip(
-        (pts_uv[:, 2] + 0.030) / 0.028, 0.0, 1.0
+    upper_crown = np.clip((pts_uv[:, 1] - 0.010) / 0.030, 0.0, 1.0)
+    z_front_w = np.maximum(
+        np.clip((pts_uv[:, 2] + 0.038) / 0.030, 0.0, 1.0), upper_crown
     )
+    collar_w = np.clip((pts_uv[:, 1] + 0.095) / 0.028, 0.0, 1.0) * z_front_w
 
-    # Process most-frontal verified STILL view first so video/oblique frames never blur eyes or mouth
+    is_bottom_view_flags: List[bool] = []
+    for i in range(len(orig_bgr_list)):
+      by_slot = (
+          slot_names is not None
+          and i < len(slot_names)
+          and slot_names[i] == "bottom"
+      )
+      ext_i = extri_vggt[i]
+      R_i = ext_i[:3, :3].astype(np.float64)
+      t_i = ext_i[:3, 3].astype(np.float64)
+      cam_fl_i = s_align * (r_align @ (-R_i.T @ t_i)) + t_align
+      by_pitch = float(cam_fl_i[1]) < float(nostril_ctr[1] - 0.045)
+      is_bottom_view_flags.append(bool(by_slot or by_pitch))
+
     still_cutoff = (
         len(orig_bgr_list) if num_still_views is None else num_still_views
     )
@@ -650,46 +833,66 @@ class KatanReconstructor:
         range(len(orig_bgr_list)),
         key=lambda i: (
             0
-            if (sq_analyses[i].ok and sq_analyses[i].landmarks_2d is not None)
-            else 1,
+            if (
+                sq_analyses[i].ok
+                and sq_analyses[i].landmarks_2d is not None
+                and not is_bottom_view_flags[i]
+            )
+            else (1 if is_bottom_view_flags[i] else 2),
             0 if i < still_cutoff else 1,
             abs(sq_analyses[i].yaw_deg) if sq_analyses[i].ok else 999.0,
         ),
     )
+
     ref_rgb_full: Optional[np.ndarray] = None
     ref_valid_mask: Optional[np.ndarray] = None
     ref_is_frontal = False
+    ref_skin_median = np.array([210.0, 168.0, 142.0], dtype=np.float32)
     is_eyeball_tri = np.any(tris_hit >= 3931, axis=1)
+
+    rigid_mp_to_flame: List[Tuple[int, int]] = list(RIGID_BASE_LANDMARKS)
+    front_skin_v_idx = np.where(
+        (np.arange(len(verts_m)) < 3931) & (vn[:, 2] > 0.12)
+    )[0]
 
     for idx_cam in cam_order:
       bgr = orig_bgr_list[idx_cam]
       meta = sq_metas[idx_cam]
       info = sq_analyses[idx_cam]
-      # Require verified MediaPipe landmarks so unaligned +-90 deg frames never tear jawline/eyes
-      if not info.ok or info.landmarks_2d is None:
+      is_bottom = is_bottom_view_flags[idx_cam]
+      has_lms = bool(info.ok and info.landmarks_2d is not None)
+
+      if not has_lms and not is_bottom:
         continue
 
       oh, ow = bgr.shape[:2]
-      lms_sq = info.landmarks_2d * meta["size"]
-      lms_hd_float = np.stack(
-          [
-              lms_sq[:, 0] / meta["scale"] - meta["left"],
-              lms_sq[:, 1] / meta["scale"] - meta["top"],
-          ],
-          axis=1,
-      )
+      lms_hd_float: Optional[np.ndarray] = None
+      if has_lms and info.landmarks_2d is not None:
+        lms_sq = info.landmarks_2d * meta["size"]
+        lms_hd_float = np.stack(
+            [
+                lms_sq[:, 0] / meta["scale"] - meta["left"],
+                lms_sq[:, 1] / meta["scale"] - meta["top"],
+            ],
+            axis=1,
+        )
 
-      # Direct FLAME -> HD image solvePnP (SOLVEPNP_SQPNP + LM) eliminates turning-head VGGT drift
       use_flame_pnp = False
       R_fl = np.eye(3, dtype=np.float64)
       t_fl = np.zeros(3, dtype=np.float64)
       K_hd = np.eye(3, dtype=np.float64)
 
-      if abs(info.yaw_deg) < 62.0:
+      if (
+          has_lms
+          and lms_hd_float is not None
+          and info.landmarks_2d is not None
+          and not is_bottom
+          and abs(info.yaw_deg) < 64.0
+      ):
         try:
           pnp_obj_fl = []
           pnp_img_hd = []
-          for mp_i, fl_i, _ in MP_TO_FLAME_LANDMARKS:
+          for mp_i, fl_i in rigid_mp_to_flame:
             u_n, v_n = float(info.landmarks_2d[mp_i, 0]), float(
                 info.landmarks_2d[mp_i, 1]
             )
@@ -734,6 +937,32 @@ class KatanReconstructor:
                 t_fl = tvec_fl.reshape(3)
                 if np.all(np.isfinite(R_fl)) and np.all(np.isfinite(t_fl)):
                   use_flame_pnp = True
+                  if ref_rgb_full is None and len(rigid_mp_to_flame) < 25:
+                    used_mps = {mp_k for mp_k, _ in rigid_mp_to_flame}
+                    front_v_3d = verts_m[front_skin_v_idx]
+                    front_proj, _ = cv2.projectPoints(
+                        front_v_3d, rvec_fl, tvec_fl, K_hd, None
+                    )
+                    front_uv_2d = front_proj.reshape(-1, 2)
+                    tol_px = max(4.5, min(ow, oh) * 0.007)
+                    for mp_extra in RIGID_EXTRA_MP_INDICES:
+                      if mp_extra in used_mps:
+                        continue
+                      u_e, v_e = float(info.landmarks_2d[mp_extra, 0]), float(
+                          info.landmarks_2d[mp_extra, 1]
+                      )
+                      if not (0.03 < u_e < 0.97 and 0.03 < v_e < 0.97):
+                        continue
+                      target_2d = lms_hd_float[mp_extra]
+                      d2 = np.linalg.norm(
+                          front_uv_2d - target_2d[None, :], axis=1
+                      )
+                      best_k = int(np.argmin(d2))
+                      if float(d2[best_k]) <= tol_px:
+                        rigid_mp_to_flame.append(
+                            (mp_extra, int(front_skin_v_idx[best_k]))
+                        )
+                        used_mps.add(mp_extra)
         except Exception:
           use_flame_pnp = False
 
@@ -769,12 +998,11 @@ class KatanReconstructor:
             517,
         )
       else:
-        ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
-        K = intri_vggt[idx_cam]  # (3, 3) on 518x518 padded image
+        ext = extri_vggt[idx_cam]
+        K = intri_vggt[idx_cam]
         R_cam = ext[:3, :3].astype(np.float64)
         t_cam = ext[:3, 3].astype(np.float64)
 
-        # Camera center in FLAME space: C_vggt = -R_cam.T @ t_cam
         cam_center_vggt = -R_cam.T @ t_cam
         cam_center_flame = s_align * (r_align @ cam_center_vggt) + t_align
 
@@ -784,14 +1012,12 @@ class KatanReconstructor:
         )
         cos_theta = np.sum(nrms_uv * view_dirs, axis=1)
 
-        # Project UV surface points into camera
         p_cam = (pts_vggt_world @ R_cam.T) + t_cam[None, :]
         z_cam = p_cam[:, 2]
         proj = p_cam @ K.T
         u_sq = proj[:, 0] / np.maximum(z_cam, 1e-6)
         v_sq = proj[:, 1] / np.maximum(z_cam, 1e-6)
 
-        # Map 518x518 square coords back to original HD image coords
         u_hd = u_sq / meta["scale"] - meta["left"]
         v_hd = v_sq / meta["scale"] - meta["top"]
 
@@ -808,33 +1034,31 @@ class KatanReconstructor:
             517,
         )
 
-      # Build proportional MediaPipe convex-hull mask + soft interior feather in HD coords
-      lms_hd = lms_hd_float.astype(np.int32)
-      fw = max(20, int(lms_hd[:, 0].max() - lms_hd[:, 0].min()))
-      fh = max(20, int(lms_hd[:, 1].max() - lms_hd[:, 1].min()))
-      hull = cv2.convexHull(lms_hd)
-      ds = 4
-      dw, dh = max(16, (ow + ds - 1) // ds), max(16, (oh + ds - 1) // ds)
-      face_poly_ds = np.zeros((dh, dw), dtype=np.uint8)
-      hull_ds = np.round(hull / ds).astype(np.int32)
-      cv2.fillConvexPoly(face_poly_ds, hull_ds, 255)
-      up_shift = max(2, int((fh * 0.05) / ds))
-      hull_up = hull_ds.copy()
-      hull_up[:, :, 1] = np.maximum(0, hull_up[:, :, 1] - up_shift)
-      cv2.fillConvexPoly(face_poly_ds, hull_up, 255)
-      dist_in_ds = cv2.distanceTransform(face_poly_ds, cv2.DIST_L2, 5)
-      feather_px = max(12.0, min(fw, fh) * 0.12 / ds)
-      hull_weight_ds = np.clip(dist_in_ds / feather_px, 0.0, 1.0)
+      if has_lms and lms_hd_float is not None and not is_bottom:
+        lms_hd = lms_hd_float.astype(np.int32)
+        ds = 4
+        dw, dh = max(16, (ow + ds - 1) // ds), max(16, (oh + ds - 1) // ds)
+        hull_weight_ds, valid_head_ds = self._build_hair_and_head_mask_hd(
+            bgr, lms_hd, ref_skin_median, ds=ds
+        )
+        iu_ds = np.clip(np.round(u_hd / ds).astype(np.int32), 0, dw - 1)
+        iv_ds = np.clip(np.round(v_hd / ds).astype(np.int32), 0, dh - 1)
+        hull_w = hull_weight_ds[iv_ds, iu_ds]
+        inside_face_hull = valid_head_ds[iv_ds, iu_ds] & (hull_w > 0.02)
+      else:
+        nostril_zone = (
+            (d_nostril < 1.35)
+            & (pts_uv[:, 2] > 0.025)
+            & (nrms_uv[:, 1] < 0.22)
+        )
+        hull_w = np.clip((1.35 - d_nostril) / 0.55, 0.0, 1.0)
+        hull_w = hull_w * hull_w * (3.0 - 2.0 * hull_w)
+        inside_face_hull = nostril_zone & (hull_w > 0.02)
 
-      iu_ds = np.clip(np.round(u_hd / ds).astype(np.int32), 0, dw - 1)
-      iv_ds = np.clip(np.round(v_hd / ds).astype(np.int32), 0, dh - 1)
-      hull_w = hull_weight_ds[iv_ds, iu_ds]
-      inside_face_hull = hull_w > 0.04
+      above_collar = (pts_uv[:, 1] > -0.095) & (
+          (pts_uv[:, 2] > -0.038) | (pts_uv[:, 1] > 0.010)
+      )
 
-      # Restrict texture projection to front/side head & upper-neck (never project shirt/collar or behind-head background)
-      above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.030)
-
-      # Tight Z-buffer occlusion test (2.5 mm tolerance blocks eyelid/eyeball/nostril/lip bleed)
       depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
       np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
       depth_min = cv2.erode(depth_grid, np.ones((3, 3), np.uint8))
@@ -846,8 +1070,8 @@ class KatanReconstructor:
       )
       not_occluded = occ_w > 0.02
 
-      is_frontal = abs(info.yaw_deg) < 16.0
-      cos_min = 0.25 if is_frontal else 0.35
+      is_frontal = (not is_bottom) and has_lms and (abs(info.yaw_deg) < 16.0)
+      cos_min = 0.16 if is_bottom else (0.18 if is_frontal else 0.22)
       in_bounds = (
           (z_cam > 0.05)
           & (u_hd >= 1.0)
@@ -855,7 +1079,6 @@ class KatanReconstructor:
           & (v_hd >= 1.0)
           & (v_hd < oh - 2.0)
       )
-      # Strict normal angle (>= 0.25 frontal, >= 0.35 oblique) + Z-buffer visibility + exclude eyeballs
       valid = (
           (cos_theta > cos_min)
           & in_bounds
@@ -867,7 +1090,6 @@ class KatanReconstructor:
       if not np.any(valid):
         continue
 
-      # Bilinear sample HD BGR -> RGB using 2D UV grid (avoids OpenCV SHRT_MAX 1D row limit)
       map_x_2d = np.full((tex_size, tex_size), -1.0, dtype=np.float32)
       map_y_2d = np.full((tex_size, tex_size), -1.0, dtype=np.float32)
       map_x_2d[ys[valid], xs[valid]] = u_hd[valid].astype(np.float32)
@@ -882,17 +1104,21 @@ class KatanReconstructor:
       sampled_bgr = sampled_grid[ys[valid], xs[valid]]
       sampled_rgb = sampled_bgr[:, ::-1].astype(np.float64)
 
-      # Per-view exposure & white-balance gain matching against primary frontal reference
       is_primary_ref = False
-      if ref_rgb_full is None:
+      if ref_rgb_full is None and not is_bottom:
         ref_rgb_full = np.zeros((len(pts_uv), 3), dtype=np.float64)
         ref_rgb_full[valid] = sampled_rgb
         ref_valid_mask = valid.copy()
         ref_is_frontal = abs(info.yaw_deg) < 18.0
         is_primary_ref = True
-      elif ref_valid_mask is not None:
+        skin_ref_pts = valid & (pts_uv[:, 2] > 0.025) & (el_smooth < 0.25)
+        if int(np.sum(skin_ref_pts)) > 100:
+          ref_skin_median = np.median(
+              ref_rgb_full[skin_ref_pts], axis=0
+          ).astype(np.float32)
+      elif ref_valid_mask is not None and ref_rgb_full is not None:
         overlap = valid & ref_valid_mask & (pts_uv[:, 2] > 0.015)
-        if int(np.sum(overlap)) >= 200:
+        if int(np.sum(overlap)) >= 120:
           cam_full = np.zeros((len(pts_uv), 3), dtype=np.float64)
           cam_full[valid] = sampled_rgb
           ref_med = np.median(ref_rgb_full[overlap], axis=0)
@@ -900,19 +1126,27 @@ class KatanReconstructor:
           gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.78, 1.28)
           sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
 
-      # Smooth high-exponent view weighting + strict single-shot frontal lock on eyes/lips
       frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
       video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
       eff_cos = np.maximum(cos_theta[valid], 0.0)
       w = (
-          (eff_cos**2.6)
+          (eff_cos**3.0)
           * frontal_boost
           * video_factor
           * hull_w[valid]
           * collar_w[valid]
           * occ_w[valid]
       )
-      if (
+
+      if is_bottom:
+        nostril_boost = 1.0 + 2.4 * np.exp(-1.2 * (d_nostril[valid] ** 2))
+        eye_mouth_block = 1.0 - np.maximum.reduce([
+            np.exp(-1.5 * (d_eye_l[valid] ** 2)),
+            np.exp(-1.5 * (d_eye_r[valid] ** 2)),
+            np.exp(-1.5 * (d_mouth[valid] ** 2)),
+        ])
+        w *= nostril_boost * np.clip(eye_mouth_block, 0.0, 1.0)
+      elif (
           (not is_primary_ref)
           and ref_is_frontal
           and (ref_valid_mask is not None)
@@ -926,14 +1160,12 @@ class KatanReconstructor:
       accum_rgb[valid] += sampled_rgb * w[:, None]
       accum_w[valid] += w
 
-    # Build UV image and seamlessly extrapolate skin/hair across unprojected regions (no black/dark halo)
     tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
     hit = accum_w > 1e-6
     tex[ys[hit], xs[hit]] = np.clip(
         accum_rgb[hit] / accum_w[hit, None], 0, 255
     ).astype(np.uint8)
 
-    # Compute representative median skin color from central face for seamless neck/side-head fill
     center_mask = (
         hit
         & (xs > int(tex_size * 0.35))
@@ -951,7 +1183,6 @@ class KatanReconstructor:
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     tex_mask[ys[hit], xs[hit]] = 255
 
-    # Isolate eye & lip UV islands before inpainting so dark eyelashes/lip borders never bleed onto skin
     eye_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     lips_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     masks_pkl = (
@@ -986,7 +1217,6 @@ class KatanReconstructor:
         feature_uv_mask, np.ones((7, 7), np.uint8)
     )
 
-    # Close tiny internal triangle/raster seams: fill skin-only holes using only valid neighbor skin pixels
     closed_mask = cv2.morphologyEx(
         tex_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)
     )
@@ -995,7 +1225,6 @@ class KatanReconstructor:
         pinholes, cv2.bitwise_not(feature_uv_mask)
     )
     if np.any(skin_pinholes > 0):
-      # Temporarily mask out dark eyelash/lip pixels from inpaint neighborhood so they cannot bleed into skin
       tex_skin_src = tex.copy()
       skin_only_valid = cv2.bitwise_and(
           tex_mask, cv2.bitwise_not(feature_border_mask)
@@ -1010,7 +1239,6 @@ class KatanReconstructor:
         tex = cv2.inpaint(tex, skin_pinholes, 5, cv2.INPAINT_TELEA)
       tex_mask = cv2.bitwise_or(tex_mask, skin_pinholes)
 
-    # Fill isolated eye and lip interior holes separately without cross-bleeding with surrounding skin
     for feat_mask in (eye_uv_mask, lips_uv_mask):
       feat_holes = cv2.bitwise_and(pinholes, feat_mask)
       if np.any(feat_holes > 0):
@@ -1018,19 +1246,16 @@ class KatanReconstructor:
         tex[feat_holes > 0] = inpainted_feat[feat_holes > 0]
         tex_mask = cv2.bitwise_or(tex_mask, feat_holes)
 
-    # Trim noisy fringe edge for smooth outer skin/hair blending (keep eyes & lips intact in alpha)
     clean_mask = cv2.erode(tex_mask, np.ones((9, 9), np.uint8))
     if not np.any(clean_mask > 0):
       clean_mask = tex_mask
 
-    # Exclude eye/lip borders only when choosing Voronoi extrapolation sources for outer regions
     voronoi_src_mask = cv2.bitwise_and(
         clean_mask, cv2.bitwise_not(feature_border_mask)
     )
     if not np.any(voronoi_src_mask > 0):
       voronoi_src_mask = clean_mask
 
-    # Nearest-pixel Voronoi extrapolation -> heavy 2D isotropic blur (eliminates horizontal scanline streaks)
     dist_out, (nearest_y, nearest_x) = distance_transform_edt(
         voronoi_src_mask == 0, return_distances=True, return_indices=True
     )
@@ -1039,52 +1264,62 @@ class KatanReconstructor:
         np.float32
     )
 
-    # Sample real upper-forehead hair color safely from primary frontal photo (with warm-brown fallback)
     hair_tone = np.clip(skin_median.astype(np.float32) * 0.34, 28, 72)
-    try:
-      ref_idx = cam_order[0]
-      ref_info = sq_analyses[ref_idx]
-      if (
-          ref_info.ok
-          and ref_info.landmarks_2d is not None
-          and abs(ref_info.yaw_deg) < 20.0
-      ):
-        ref_bgr = orig_bgr_list[ref_idx]
-        ref_meta = sq_metas[ref_idx]
-        rh, rw = ref_bgr.shape[:2]
-        lms_r = ref_info.landmarks_2d * ref_meta["size"]
-        lms_r_hd = np.stack(
-            [
-                lms_r[:, 0] / ref_meta["scale"] - ref_meta["left"],
-                lms_r[:, 1] / ref_meta["scale"] - ref_meta["top"],
-            ],
-            axis=1,
-        )
-        fx0, fx1 = float(lms_r_hd[:, 0].min()), float(lms_r_hd[:, 0].max())
-        fy0, fy1 = float(lms_r_hd[:, 1].min()), float(lms_r_hd[:, 1].max())
-        fw_r, fh_r = max(20.0, fx1 - fx0), max(20.0, fy1 - fy0)
-        hy0 = max(0, int(fy0 - fh_r * 0.16))
-        hy1 = max(hy0 + 4, int(fy0 - fh_r * 0.02))
-        hx0 = max(0, int(fx0 + fw_r * 0.25))
-        hx1 = min(rw, int(fx1 - fw_r * 0.25))
-        if hy1 > hy0 and hx1 > hx0:
-          crop_rgb = (
-              ref_bgr[hy0:hy1, hx0:hx1, ::-1].reshape(-1, 3).astype(np.float32)
+    projected_hair_mask = (
+        hit
+        & ((pts_uv[:, 1] > 0.048) | ((pts_uv[:, 2] < -0.015) & (pts_uv[:, 1] > 0.0)))
+    )
+    if int(np.sum(projected_hair_mask)) > 120:
+      hair_tone = np.clip(
+          np.median(
+              tex[ys[projected_hair_mask], xs[projected_hair_mask]], axis=0
+          ).astype(np.float32),
+          18,
+          125,
+      )
+    else:
+      try:
+        ref_idx = cam_order[0]
+        ref_info = sq_analyses[ref_idx]
+        if (
+            ref_info.ok
+            and ref_info.landmarks_2d is not None
+            and abs(ref_info.yaw_deg) < 20.0
+        ):
+          ref_bgr = orig_bgr_list[ref_idx]
+          ref_meta = sq_metas[ref_idx]
+          rh, rw = ref_bgr.shape[:2]
+          lms_r = ref_info.landmarks_2d * ref_meta["size"]
+          lms_r_hd = np.stack(
+              [
+                  lms_r[:, 0] / ref_meta["scale"] - ref_meta["left"],
+                  lms_r[:, 1] / ref_meta["scale"] - ref_meta["top"],
+              ],
+              axis=1,
           )
-          skin_lum = float(skin_median.mean())
-          lum = crop_rgb.mean(axis=1)
-          # Accept only darker-than-skin natural hair tones (reject green/blue wall background)
-          nat = (
-              (lum < skin_lum * 0.72)
-              & (lum > 14.0)
-              & (crop_rgb[:, 0] >= crop_rgb[:, 1] - 8.0)
-          )
-          if int(np.sum(nat)) > 60:
-            hair_tone = np.clip(np.median(crop_rgb[nat], axis=0), 22, 105)
-    except Exception:
-      pass
+          fx0, fx1 = float(lms_r_hd[:, 0].min()), float(lms_r_hd[:, 0].max())
+          fy0, fy1 = float(lms_r_hd[:, 1].min()), float(lms_r_hd[:, 1].max())
+          fw_r, fh_r = max(20.0, fx1 - fx0), max(20.0, fy1 - fy0)
+          hy0 = max(0, int(fy0 - fh_r * 0.22))
+          hy1 = max(hy0 + 4, int(fy0 - fh_r * 0.02))
+          hx0 = max(0, int(fx0 + fw_r * 0.20))
+          hx1 = min(rw, int(fx1 - fw_r * 0.20))
+          if hy1 > hy0 and hx1 > hx0:
+            crop_rgb = (
+                ref_bgr[hy0:hy1, hx0:hx1, ::-1].reshape(-1, 3).astype(np.float32)
+            )
+            skin_lum = float(skin_median.mean())
+            lum = crop_rgb.mean(axis=1)
+            nat = (
+                (lum < skin_lum * 0.78)
+                & (lum > 14.0)
+                & (crop_rgb[:, 0] >= crop_rgb[:, 1] - 8.0)
+            )
+            if int(np.sum(nat)) > 60:
+              hair_tone = np.clip(np.median(crop_rgb[nat], axis=0), 20, 115)
+      except Exception:
+        pass
 
-    # Sample real lower-cheek / chin neck tone
     neck_pts_mask = hit & (pts_uv[:, 1] < -0.045) & (pts_uv[:, 1] > -0.088)
     if int(np.sum(neck_pts_mask)) > 100:
       neck_med = np.median(
@@ -1098,7 +1333,6 @@ class KatanReconstructor:
     else:
       skin_bg = np.clip(skin_median.astype(np.float32) * 0.90, 85, 232)
 
-    # Build 3D-height & depth maps in Polar UV space so scalp/back-of-head hair & neck map accurately
     y3d_map = np.full((tex_size, tex_size), -0.02, dtype=np.float32)
     z3d_map = np.full((tex_size, tex_size), -0.05, dtype=np.float32)
     y3d_map[ys, xs] = pts_uv[:, 1].astype(np.float32)
@@ -1116,17 +1350,15 @@ class KatanReconstructor:
         + skin_bg[None, None, :] * (1.0 - hair_factor)
     ).astype(np.float32)
 
-    # Smooth bridge (~34px) directly into clean head/neck/scalp gradient
     extrap_weight = np.exp(-((dist_out.astype(np.float32) / 34.0) ** 1.3))[
         ..., None
     ]
     outer_fill = extrap_smooth * extrap_weight + bg * (1.0 - extrap_weight)
 
-    # Wide UV border feather (~28px) so cheek/temple/jawline transition is completely seamless
     dist_in = cv2.distanceTransform(clean_mask, cv2.DIST_L2, 5).astype(
         np.float32
     )
-    alpha = np.clip(dist_in / 28.0, 0.0, 1.0)[..., None]
+    alpha = np.clip(dist_in / 32.0, 0.0, 1.0)[..., None]
     final_rgb = np.clip(
         tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha), 0, 255
     ).astype(np.uint8)
@@ -1159,13 +1391,16 @@ class KatanReconstructor:
     ]
     extra_slots = sorted(k for k in slot_images_bgr if k.startswith("extra_"))
     orig_bgr_list: List[np.ndarray] = []
+    used_slot_names: List[str] = []
     for s in ordered_slots + extra_slots:
       if s in slot_images_bgr and slot_images_bgr[s] is not None:
         orig_bgr_list.append(slot_images_bgr[s])
+        used_slot_names.append(s)
 
     # Keep total VGGT batch <= 8 frames so 8 GB VRAM stays safe
     if len(orig_bgr_list) > 8:
       orig_bgr_list = orig_bgr_list[:8]
+      used_slot_names = used_slot_names[:8]
 
     video_frames_used = 0
     if video_path is not None and video_path.exists() and len(orig_bgr_list) < 8:
@@ -1173,6 +1408,7 @@ class KatanReconstructor:
       vframes = self.qc.extract_best_video_frames(video_path, max_frames=max_v)
       for vf, _ in vframes:
         orig_bgr_list.append(vf)
+        used_slot_names.append("video_frame")
         video_frames_used += 1
     t_val_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -1222,6 +1458,7 @@ class KatanReconstructor:
         t_align,
         tex_size=1024,
         num_still_views=num_still_views,
+        slot_names=used_slot_names,
     )
     morphs = compute_nose_morph_targets(aligned_verts_m)
     out_dir.mkdir(parents=True, exist_ok=True)
