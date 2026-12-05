@@ -92,7 +92,7 @@ function upgradeToClinicalSkinMaterial(mat: THREE.Material): THREE.Material {
     sheenRoughness: 0.88,
     sheenColor: new THREE.Color('#ffe5d6'),
     clearcoat: 0.0,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
     depthWrite: true,
     depthTest: true,
     vertexColors: mat.vertexColors,
@@ -108,7 +108,7 @@ function upgradeToClinicalSkinMaterial(mat: THREE.Material): THREE.Material {
 
 function enforceFrontSideDepth(mat: THREE.Material): THREE.Material {
   const upgraded = upgradeToClinicalSkinMaterial(mat);
-  upgraded.side = THREE.DoubleSide;
+  upgraded.side = THREE.FrontSide;
   upgraded.depthWrite = true;
   upgraded.depthTest = true;
   upgraded.needsUpdate = true;
