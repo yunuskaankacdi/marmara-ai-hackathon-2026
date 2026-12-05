@@ -6,16 +6,19 @@ import {
   Redo2,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Undo2,
 } from 'lucide-react';
 import {
   CAMERA_PRESETS,
+  CLINICAL_PRESETS,
   formatToolValue,
   getActiveToolChanges,
   NOSE_TOOLS,
 } from '../config/noseTools';
 import type {
   AnatomicalMetricSnapshot,
+  ClinicalPreset,
   NoseToolDefinition,
   NoseToolId,
   NoseToolValues,
@@ -34,6 +37,7 @@ interface ToolPanelProps {
   onPreviewValue: (tool: NoseToolDefinition, value: number) => void;
   onCommitValue: (tool: NoseToolDefinition, value: number) => void;
   onResetTool: (tool: NoseToolDefinition) => void;
+  onApplyPreset: (preset: ClinicalPreset) => void;
   onResetAll: () => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -52,6 +56,7 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
   onPreviewValue,
   onCommitValue,
   onResetTool,
+  onApplyPreset,
   onResetAll,
   onUndo,
   onRedo,
@@ -196,6 +201,29 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
       </div>
 
       <div className="panel-scroll-body">
+        <div className="tool-group">
+          <div className="tool-group-label">
+            <span>Klinik Önayarlar</span>
+            <span className="preset-sub-tag">
+              <Sparkles size={11} /> 1 Tık Plan
+            </span>
+          </div>
+          <div className="presets-grid">
+            {CLINICAL_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className="preset-btn"
+                onClick={() => onApplyPreset(preset)}
+                title={preset.subtitle}
+              >
+                <strong>{preset.label}</strong>
+                <span>{preset.subtitle}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="tool-group">
           <div className="tool-group-label">
             <span>Temel Araçlar (6)</span>

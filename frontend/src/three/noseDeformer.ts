@@ -14,6 +14,11 @@ function wendlandOrGaussian(dist: number, sigma: number, cutoff: number): number
   return g * t * t;
 }
 
+function smoothstepRange(edge0: number, edge1: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 function clampVecLength(x: number, y: number, z: number, maxLen: number): [number, number, number] {
   const len = Math.hypot(x, y, z);
   if (len <= maxLen || len === 0) return [x, y, z];
@@ -136,12 +141,15 @@ export class NoseDeformer {
     const zMm = pz * this.unitScaleMm;
 
     const sellion = this.baseLandmarks.sellion;
+    const glabella = this.baseLandmarks.glabella;
     const rhinion = this.baseLandmarks.rhinion;
     const pronasale = this.baseLandmarks.pronasale;
     const subnasale = this.baseLandmarks.subnasale;
+    const upperLip = this.baseLandmarks.upper_lip;
     const alarL = this.baseLandmarks.alar_left;
     const alarR = this.baseLandmarks.alar_right;
 
+    const glaY = glabella[1] * this.unitScaleMm;
     const selX = sellion[0] * this.unitScaleMm;
     const selY = sellion[1] * this.unitScaleMm;
     const selZ = sellion[2] * this.unitScaleMm;
@@ -156,6 +164,7 @@ export class NoseDeformer {
 
     const subY = subnasale[1] * this.unitScaleMm;
     const subZ = subnasale[2] * this.unitScaleMm;
+    const lipAnchorY = upperLip[1] * this.unitScaleMm;
 
     const alarLX = alarL[0] * this.unitScaleMm;
     const alarLY = alarL[1] * this.unitScaleMm;
@@ -167,8 +176,8 @@ export class NoseDeformer {
 
     const midXMm = this.midlineX * this.unitScaleMm;
 
-    // Quick bounding cull in mm (covers philtrum/upper-lip and perialar cheek tension zone)
-    if (zMm < subZ - 40 || Math.abs(xMm - midXMm) > 56 || yMm > selY + 30 || yMm < subY - 34) {
+    // Quick bounding cull in mm (covers philtrum/upper-lip, perialar cheek & glabella coupling zone)
+    if (zMm < subZ - 42 || Math.abs(xMm - midXMm) > 56 || yMm > glaY + 26 || yMm < lipAnchorY - 12) {
       return [0, 0, 0];
     }
 
@@ -318,28 +327,36 @@ export class NoseDeformer {
       dzMm -= this.dorsalNormal.z * values.supratip_break * w;
     }
 
-    // 13. Soft-tissue Perialar Cheek & Upper-Lip (Philtrum) Biomechanical Coupling
-    // Real rhinoplasty shifts adjacent philtrum/lip and nasolabial cheek tissue smoothly
-    const lipY = subY - 7.5;
+    // 13. Soft-tissue Perialar Cheek, Philtrum & Glabella Biomechanical Coupling
+    // Real rhinoplasty shifts adjacent philtrum/lip and nasolabial cheek tissue smoothly while protecting mouth slit & eyes
+    const lipY = (subY + lipAnchorY) * 0.54;
     const lipZ = subZ - 1.0;
     const dLip = Math.hypot((xMm - midXMm) * 0.85, (yMm - lipY) * 1.15, zMm - lipZ);
-    const wLip = wendlandOrGaussian(dLip, 11.5, 24);
+    const lipProtect = smoothstepRange(lipAnchorY - 2.0, lipAnchorY + 5.5, yMm);
+    const wLip = wendlandOrGaussian(dLip, 11.5, 24) * lipProtect;
     if (wLip > 1e-4) {
       const tipLiftMm = (values.tip_rotation / 15.0) * 2.4;
-      const lipPullY = tipLiftMm * 0.28 + values.columella_show * 0.16 - values.nose_length * 0.14;
-      const lipPullZ = values.tip_projection * 0.18 + tipLiftMm * 0.08;
+      const lipPullY = tipLiftMm * 0.34 + values.columella_show * 0.16 - values.nose_length * 0.15;
+      const lipPullZ = values.tip_projection * 0.20 + tipLiftMm * 0.10;
       dyMm += lipPullY * wLip;
       dzMm += lipPullZ * wLip;
     }
 
-    const dCheekL = Math.hypot(xMm - (alarLX + 8), yMm - (alarLY + 2), zMm - (alarLZ - 3));
-    const dCheekR = Math.hypot(xMm - (alarRX - 8), yMm - (alarRY + 2), zMm - (alarRZ - 3));
-    const wCheekL = wendlandOrGaussian(dCheekL, 12.5, 27);
-    const wCheekR = wendlandOrGaussian(dCheekR, 12.5, 27);
+    const dCheekL = Math.hypot(xMm - (alarLX + 9.5), yMm - (alarLY - 1.5), zMm - (alarLZ - 3.5));
+    const dCheekR = Math.hypot(xMm - (alarRX - 9.5), yMm - (alarRY - 1.5), zMm - (alarRZ - 3.5));
+    const eyeProtect = 1.0 - smoothstepRange(alarLY + 4.0, selY + 2.0, yMm);
+    const wCheekL = wendlandOrGaussian(dCheekL, 12.5, 26) * eyeProtect;
+    const wCheekR = wendlandOrGaussian(dCheekR, 12.5, 26) * eyeProtect;
     if (wCheekL > 1e-4 || wCheekR > 1e-4) {
-      const lateralPull = values.alar_base_width * 0.18 + values.nostril_flare * 0.14 + values.dorsum_width * 0.10;
+      const lateralPull = values.alar_base_width * 0.24 + values.nostril_flare * 0.20 + values.dorsum_width * 0.10;
       dxMm += (wCheekL - wCheekR) * lateralPull;
-      dzMm -= (wCheekL + wCheekR) * Math.abs(lateralPull) * 0.12;
+      dzMm += (wCheekL + wCheekR) * (values.tip_projection * 0.10 - values.alar_base_width * 0.07);
+    }
+
+    const glaPull = values.radix_height * 0.22 + values.dorsal_hump * 0.07;
+    if (Math.abs(glaPull) > 0.02) {
+      const dGla = Math.hypot(xMm - midXMm, yMm - (selY + glaY) * 0.55, zMm - selZ);
+      dzMm += glaPull * wendlandOrGaussian(dGla, 11.0, 22.0);
     }
 
     // Safety clamp against extreme compound stretching (> 11mm)

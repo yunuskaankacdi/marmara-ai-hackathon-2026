@@ -1,5 +1,6 @@
 import type {
   CameraPreset,
+  ClinicalPreset,
   MediaSlotConfig,
   NoseToolDefinition,
   NoseToolId,
@@ -337,3 +338,49 @@ export function isSameToolValues(a: NoseToolValues, b: NoseToolValues): boolean 
     (k) => Math.abs(a[k] - b[k]) < 1e-4,
   );
 }
+
+export const CLINICAL_PRESETS: ClinicalPreset[] = [
+  {
+    id: 'natural_hump',
+    label: 'Doğal Kemer',
+    subtitle: 'Düz sırt · hafif uç desteği',
+    values: {
+      dorsal_hump: -2.4,
+      tip_rotation: 3.5,
+      supratip_break: 0.7,
+    },
+  },
+  {
+    id: 'refined_profile',
+    label: 'Zarif Profil',
+    subtitle: 'İnce uç · yumuşak kalkıklık',
+    values: {
+      dorsal_hump: -3.0,
+      tip_rotation: 8.5,
+      tip_width: -1.4,
+      alar_base_width: -1.5,
+      supratip_break: 1.0,
+    },
+  },
+  {
+    id: 'masculine_natural',
+    label: 'Erkek Doğal',
+    subtitle: 'Güçlü düz sırt · korunan açı',
+    values: {
+      dorsal_hump: -2.0,
+      tip_projection: 1.0,
+      tip_rotation: 1.5,
+      radix_height: 0.5,
+    },
+  },
+  {
+    id: 'symmetry_balance',
+    label: 'Simetri Denge',
+    subtitle: 'Orta hat · kanat uyumu',
+    values: {
+      deviation_correction: 85,
+      alar_base_width: -1.5,
+      dorsum_width: -0.8,
+    },
+  },
+];

@@ -67,6 +67,13 @@ export interface NoseToolDefinition {
   symmetric: boolean;
 }
 
+export interface ClinicalPreset {
+  id: string;
+  label: string;
+  subtitle: string;
+  values: Partial<NoseToolValues>;
+}
+
 export interface CameraPreset {
   id: ViewId;
   label: string;

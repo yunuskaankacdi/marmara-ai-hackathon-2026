@@ -31,6 +31,7 @@ import {
 } from '../three/paftaGenerator';
 import type {
   AnatomicalMetricSnapshot,
+  ClinicalPreset,
   CompareMode,
   NoseToolDefinition,
   NoseToolId,
@@ -176,6 +177,21 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
       });
     },
     [commitValues],
+  );
+
+  const handleApplyPreset = useCallback(
+    (preset: ClinicalPreset) => {
+      const next: NoseToolValues = {
+        ...DEFAULT_TOOL_VALUES,
+        ...preset.values,
+      };
+      setToolValues(next);
+      commitValues(next);
+      if (autoCamera) {
+        triggerView('oblique_right');
+      }
+    },
+    [autoCamera, commitValues, triggerView],
   );
 
   const handleSceneReady = useCallback((handle: SceneHandle) => {
@@ -442,6 +458,7 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
           onPreviewValue={handlePreviewValue}
           onCommitValue={handleCommitValue}
           onResetTool={handleResetTool}
+          onApplyPreset={handleApplyPreset}
           onResetAll={handleResetAll}
           onUndo={handleUndo}
           onRedo={handleRedo}
