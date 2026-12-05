@@ -53,14 +53,14 @@ interface OverlaySnapshot {
 }
 
 function addClinicalLights(scene: THREE.Scene): void {
-  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.52);
+  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.66);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.12);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.04);
   keyLight.position.set(1.3, 1.5, 2.2);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.4);
+  const fillLight = new THREE.DirectionalLight(0xf3f7fc, 0.64);
   fillLight.position.set(-1.6, 0.35, 1.55);
   scene.add(fillLight);
 
