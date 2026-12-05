@@ -210,3 +210,30 @@ def export_head_glb(
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(header + json_hdr + json_bytes + bin_hdr + bin_blob)
     return out
+
+
+def export_head_obj(
+    out_path: str | Path,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    uvs: np.ndarray,
+) -> Path:
+    """Write a triangulated Wavefront .obj preserving exact 1-to-1 vertex order and UV (vt) coordinates."""
+    verts = np.asarray(vertices, dtype=np.float64)
+    tris = np.asarray(faces, dtype=np.int32)
+    uv = np.asarray(uvs, dtype=np.float64)
+
+    lines = ["# Katan FLAME 2023 Open neutral head mesh (CC-BY-4.0)", f"# vertices={len(verts)} faces={len(tris)}"]
+    for vx, vy, vz in verts:
+        lines.append(f"v {vx:.6f} {vy:.6f} {vz:.6f}")
+    for u, v in uv:
+        # OBJ vt origin is bottom-left (v_obj = 1 - v_gltf)
+        lines.append(f"vt {u:.6f} {1.0 - v:.6f}")
+    for i0, i1, i2 in tris:
+        a, b, c = int(i0) + 1, int(i1) + 1, int(i2) + 1
+        lines.append(f"f {a}/{a} {b}/{b} {c}/{c}")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out

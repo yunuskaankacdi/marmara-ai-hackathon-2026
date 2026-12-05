@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -11,6 +12,32 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
+
+register_heif_opener()
+
+
+def decode_image_bytes_to_bgr(raw_bytes: bytes, max_side: int = 1600) -> Optional[np.ndarray]:
+    """Decode JPG/PNG/WEBP/HEIC bytes with EXIF orientation fix into BGR numpy array."""
+    if not raw_bytes:
+        return None
+    try:
+        pil_img = Image.open(io.BytesIO(raw_bytes))
+        pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+        rgb = np.asarray(pil_img, dtype=np.uint8)
+        img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Exception:
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+
+    h, w = img.shape[:2]
+    if max(h, w) > max_side:
+        scale = max_side / float(max(h, w))
+        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    return img
 
 SLOT_LABELS_TR = {
     "front": "Ön fotoğraf",
@@ -20,13 +47,13 @@ SLOT_LABELS_TR = {
     "profile_left": "Sol profil (−90°)",
 }
 
-# Expected yaw angle ranges in degrees (positive = turned left, negative = turned right in camera coords)
+# Expected yaw angle ranges in degrees (positive = turned right, negative = turned left)
 EXPECTED_YAW_RANGES: Dict[str, Tuple[float, float]] = {
     "front": (-18.0, 18.0),
-    "oblique_right": (-65.0, -15.0),
-    "oblique_left": (15.0, 65.0),
-    "profile_right": (-95.0, -45.0),
-    "profile_left": (45.0, 95.0),
+    "oblique_right": (15.0, 68.0),
+    "oblique_left": (-68.0, -15.0),
+    "profile_right": (45.0, 105.0),
+    "profile_left": (-105.0, -45.0),
 }
 
 

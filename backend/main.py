@@ -13,6 +13,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
+from backend.qc import decode_image_bytes_to_bgr
 from backend.reconstructor import KatanReconstructor
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,18 +43,7 @@ async def _decode_upload_bgr(upload: Optional[UploadFile]) -> Optional[np.ndarra
     if upload is None:
         return None
     raw = await upload.read()
-    if not raw:
-        return None
-    arr = np.frombuffer(raw, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        return None
-    # Cap huge phone photos at 1600px max side for fast texture blending
-    h, w = img.shape[:2]
-    if max(h, w) > 1600:
-        scale = 1600.0 / max(h, w)
-        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-    return img
+    return decode_image_bytes_to_bgr(raw, max_side=1600)
 
 
 @app.get("/api/health")

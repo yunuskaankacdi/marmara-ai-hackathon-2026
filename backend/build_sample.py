@@ -9,7 +9,7 @@ from backend.flame_model import (
     extract_anatomical_landmarks,
     load_flame_template,
 )
-from backend.glb_exporter import export_head_glb, make_placeholder_skin_texture
+from backend.glb_exporter import export_head_glb, export_head_obj, make_placeholder_skin_texture
 from backend.nose_tools import (
     NOSE_TOOLS,
     compute_nose_morph_targets,
@@ -31,6 +31,9 @@ def main() -> None:
     tex = make_placeholder_skin_texture(1024)
     out_glb = root / "frontend" / "sample_head.glb"
     export_head_glb(out_glb, aligned_verts, flame["faces"], uvs, tex, morphs, tool_order=order)
+
+    out_obj = root / "shared" / "flame_neutral.obj"
+    export_head_obj(out_obj, aligned_verts, flame["faces"], uvs)
 
     out_meta = root / "frontend" / "nose_tools.json"
     out_meta.write_text(

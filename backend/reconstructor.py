@@ -454,9 +454,6 @@ class KatanReconstructor:
         accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
         for idx_cam, (bgr, meta, info) in enumerate(zip(orig_bgr_list, sq_metas, sq_analyses)):
-            if not info.ok or info.landmarks_2d is None:
-                continue
-
             ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
             K = intri_vggt[idx_cam]    # (3, 3) on 518x518 padded image
             R_cam = ext[:3, :3]
@@ -482,14 +479,17 @@ class KatanReconstructor:
             v_hd = v_sq / meta["scale"] - meta["top"]
             oh, ow = bgr.shape[:2]
 
-            # Build face-oval soft mask in HD coords to reject background bleed onto cheek/jaw edges
-            lms_sq = info.landmarks_2d * meta["size"]
-            lms_hd_x = lms_sq[:, 0] / meta["scale"] - meta["left"]
-            lms_hd_y = lms_sq[:, 1] / meta["scale"] - meta["top"]
-            face_cx, face_cy = float(lms_hd_x.mean()), float(lms_hd_y.mean())
-            face_rx = max(30.0, float((lms_hd_x.max() - lms_hd_x.min()) * 0.72))
-            face_ry = max(40.0, float((lms_hd_y.max() - lms_hd_y.min()) * 0.78))
-            oval_d = ((u_hd - face_cx) / face_rx) ** 2 + ((v_hd - face_cy) / face_ry) ** 2
+            # Build face-oval soft mask in HD coords when landmarks exist; fallback for extreme 90° profiles
+            if info.ok and info.landmarks_2d is not None:
+                lms_sq = info.landmarks_2d * meta["size"]
+                lms_hd_x = lms_sq[:, 0] / meta["scale"] - meta["left"]
+                lms_hd_y = lms_sq[:, 1] / meta["scale"] - meta["top"]
+                face_cx, face_cy = float(lms_hd_x.mean()), float(lms_hd_y.mean())
+                face_rx = max(30.0, float((lms_hd_x.max() - lms_hd_x.min()) * 0.72))
+                face_ry = max(40.0, float((lms_hd_y.max() - lms_hd_y.min()) * 0.78))
+                oval_d = ((u_hd - face_cx) / face_rx) ** 2 + ((v_hd - face_cy) / face_ry) ** 2
+            else:
+                oval_d = np.full_like(u_hd, 0.7)
 
             # Simple z-buffer occlusion test via rendered mesh vertices
             vc = (verts_vggt_world @ R_cam.T) + t_cam[None, :]
@@ -529,8 +529,8 @@ class KatanReconstructor:
             sampled_rgb = sampled_bgr[:, ::-1].astype(np.float64)
 
             # View angle weight + gentle frontal priority for eyes/lips/nose bridge
-            frontal_boost = 1.45 if abs(info.yaw_deg) < 18.0 else 1.0
-            w = (np.maximum(cos_theta[valid], 0.0) ** 3.2) * frontal_boost * max(0.3, 1.15 - oval_d[valid])
+            frontal_boost = 1.45 if (info.ok and abs(info.yaw_deg) < 18.0) else (0.75 if not info.ok else 1.0)
+            w = (np.maximum(cos_theta[valid], 0.0) ** 3.2) * frontal_boost * np.clip(1.15 - oval_d[valid], 0.3, 1.0)
             accum_rgb[valid] += sampled_rgb * w[:, None]
             accum_w[valid] += w
 
