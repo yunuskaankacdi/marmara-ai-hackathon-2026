@@ -3,3 +3,16 @@ __pycache__/
 *.pyc
 .env
 *.log
+venv/
+__pycache__/
+*.pyc
+data/
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.mov
+*.pkl
+*.pth
+*.safetensors
+*.task
