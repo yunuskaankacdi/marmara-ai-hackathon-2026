@@ -52,13 +52,19 @@ def compute_face_uvs(vertices_m: np.ndarray) -> np.ndarray:
     ny = vy / norm
     nz = vz / norm
 
-    # Angle from +Z (nose front = 0, ears/scalp/chin = pi/2, single back-of-head pole = pi)
-    alpha = np.arccos(np.clip(nz, -1.0, 1.0))
+    # Tilt polar pole down by 65 deg so alpha=pi sits inside the open neck bottom
+    # (zero wrap-around triangles on the back of the head/neck)
+    ang = np.deg2rad(65.0)
+    ny2 = ny * np.cos(ang) - nz * np.sin(ang)
+    nz2 = ny * np.sin(ang) + nz * np.cos(ang)
+
+    # Angle from +Z (nose front = 0, ears/scalp/chin = pi/2, pole inside open neck = pi)
+    alpha = np.arccos(np.clip(nz2, -1.0, 1.0))
     radius = 0.48 * ((alpha / np.pi) ** 0.82)
 
-    rho_xy = np.maximum(np.sqrt(nx * nx + ny * ny), 1e-8)
+    rho_xy = np.maximum(np.sqrt(nx * nx + ny2 * ny2), 1e-8)
     u = 0.5 + radius * (nx / rho_xy)
-    v = 0.5 - radius * (ny / rho_xy)
+    v = 0.5 - radius * (ny2 / rho_xy)
 
     return np.stack([np.clip(u, 0.002, 0.998), np.clip(v, 0.002, 0.998)], axis=1).astype(np.float32)
 

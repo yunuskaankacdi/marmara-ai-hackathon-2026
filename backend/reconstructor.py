@@ -227,8 +227,19 @@ class KatanReconstructor:
         * np.clip((0.042 - vt[:, 1]) / 0.010, 0.0, 1.0)
         * np.clip((vt[:, 2] - 0.032) / 0.010, 0.0, 1.0)
     )
+    # Dampen Stage-2 non-rigid offset around eyelids & lips to prevent triangle folding while keeping nose 100% free
+    eye_l_v = 0.5 * (vt[1033] + vt[2119])
+    eye_r_v = 0.5 * (vt[2382] + vt[3146])
+    mouth_v = 0.5 * (vt[1717] + vt[2834])
+    d_el_v = np.maximum.reduce([
+        np.exp(-1.8 * np.sum(((vt - eye_l_v[None, :]) / np.array([[0.020, 0.013, 0.024]])) ** 2, axis=1)),
+        np.exp(-1.8 * np.sum(((vt - eye_r_v[None, :]) / np.array([[0.020, 0.013, 0.024]])) ** 2, axis=1)),
+        np.exp(-1.8 * np.sum(((vt - mouth_v[None, :]) / np.array([[0.030, 0.016, 0.024]])) ** 2, axis=1)),
+    ])
+    el_damp = 1.0 - 0.68 * np.clip(d_el_v, 0.0, 1.0) * (1.0 - smooth_nose_w)
     self.freedom_weights = (
         np.clip(smooth_face_w + 0.75 * smooth_nose_w, 0.0, 1.75)
+        * el_damp
         * is_skin.astype(np.float32)
     ).astype(np.float32)
 
@@ -539,7 +550,7 @@ class KatanReconstructor:
       loss = (
           8.5 * loss_lm
           + 26.0 * loss_fit
-          + 58.0 * loss_smooth
+          + 72.0 * loss_smooth
           + 0.9 * loss_mag
       )
       loss.backward()
@@ -808,7 +819,7 @@ class KatanReconstructor:
 
     upper_crown = np.clip((pts_uv[:, 1] - 0.010) / 0.030, 0.0, 1.0)
     z_front_w = np.maximum(
-        np.clip((pts_uv[:, 2] + 0.038) / 0.030, 0.0, 1.0), upper_crown
+        np.clip((pts_uv[:, 2] + 0.068) / 0.036, 0.0, 1.0), upper_crown
     )
     collar_w = np.clip((pts_uv[:, 1] + 0.095) / 0.028, 0.0, 1.0) * z_front_w
 
@@ -1021,15 +1032,15 @@ class KatanReconstructor:
         inside_face_hull = lateral_zone & (cos_theta > 0.32)
       else:
         nostril_zone = (
-            (d_nostril < 1.35)
-            & (pts_uv[:, 2] > 0.025)
-            & (nrms_uv[:, 1] < 0.22)
+            (d_nostril < 1.75)
+            & (pts_uv[:, 2] > 0.020)
+            & (nrms_uv[:, 1] < 0.25)
         )
-        hull_w = np.clip((1.35 - d_nostril) / 0.55, 0.0, 1.0)
+        hull_w = np.clip((1.75 - d_nostril) / 0.85, 0.0, 1.0)
         hull_w = hull_w * hull_w * (3.0 - 2.0 * hull_w)
         inside_face_hull = nostril_zone & (hull_w > 0.02)
 
-      above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.032)
+      above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.068)
 
       depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
       np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
@@ -1194,7 +1205,7 @@ class KatanReconstructor:
     lips_uv_mask[ys[is_lip_px], xs[is_lip_px]] = 255
     feature_uv_mask = cv2.bitwise_or(eye_uv_mask, lips_uv_mask)
     feature_border_mask = cv2.dilate(
-        feature_uv_mask, np.ones((7, 7), np.uint8)
+        feature_uv_mask, np.ones((3, 3), np.uint8)
     )
 
     closed_mask = cv2.morphologyEx(
