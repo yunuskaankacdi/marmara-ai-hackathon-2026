@@ -222,7 +222,6 @@ class KatanReconstructor:
         lm_weights = []
         dense_face_pts = []
 
-        nose_chain_mp = (168, 6, 197, 195, 5, 4, 1, 19, 94, 2)
         nose_flame_ids = {3564, 3553, 3552}
 
         for s_idx, info in enumerate(sq_analyses):
@@ -234,18 +233,20 @@ class KatanReconstructor:
 
             # Prefer crisp still photos for 3D landmarks (avoid motion-blurred/blinking video frames)
             if abs_yaw < 55.0 and not (is_video_frame and still_ok >= 2):
-                nose_view_boost = 1.6 if abs_yaw >= 22.0 else 0.75
+                nose_view_boost = 1.35 if abs_yaw >= 22.0 else 0.9
                 for mp_idx, fl_idx, wt in MP_TO_FLAME_LANDMARKS:
                     px = int(np.clip(round(lms[mp_idx, 0] * (W - 1)), 1, W - 2))
                     py = int(np.clip(round(lms[mp_idx, 1] * (H - 1)), 1, H - 2))
                     patch_c = conf_np[s_idx, py - 1:py + 2, px - 1:px + 2]
-                    if patch_c.max() > 0.85:
-                        p3 = pts_np[s_idx, py, px]
-                        if np.isfinite(p3).all():
-                            eff_wt = wt * (nose_view_boost if fl_idx in nose_flame_ids else 1.0)
-                            src_lm_pts.append(p3)
-                            dst_flame_idx.append(fl_idx)
-                            lm_weights.append(eff_wt)
+                    patch_p = pts_np[s_idx, py - 1:py + 2, px - 1:px + 2]
+                    ok_l = (patch_c > 0.85) & np.isfinite(patch_p).all(axis=-1)
+                    if np.any(ok_l):
+                        # Median of valid 3x3 VGGT points prevents single-pixel depth spikes from folding eyelids/lips
+                        p3 = np.median(patch_p[ok_l], axis=0)
+                        eff_wt = wt * (nose_view_boost if fl_idx in nose_flame_ids else 1.0)
+                        src_lm_pts.append(p3)
+                        dst_flame_idx.append(fl_idx)
+                        lm_weights.append(eff_wt)
 
             # Tight face bounding box (trims chin+neck background outliers to avoid jawline spikes)
             xs = lms[:, 0] * (W - 1)
@@ -257,27 +258,13 @@ class KatanReconstructor:
 
             sub_pts = pts_np[s_idx, y0:y1, x0:x1]
             sub_conf = conf_np[s_idx, y0:y1, x0:x1]
-            conf_thresh = max(1.0, float(np.percentile(sub_conf, 35)))
+            conf_thresh = max(1.0, float(np.percentile(sub_conf, 40)))
             mask = (sub_conf >= conf_thresh) & np.isfinite(sub_pts).all(axis=-1)
             valid = sub_pts[mask]
             if len(valid) > 0:
                 # Subsample deterministically to ~1800 pts per view for blazingly fast GPU fitting
                 step = max(1, len(valid) // 1800)
                 dense_face_pts.append(valid[::step])
-
-            # Inject dense nasal bridge/tip points from oblique/profile still shots where projection is clearest
-            if (not is_video_frame) and 22.0 <= abs_yaw <= 82.0:
-                nose_pts = []
-                for mp_idx in nose_chain_mp:
-                    px = int(np.clip(round(lms[mp_idx, 0] * (W - 1)), 2, W - 3))
-                    py = int(np.clip(round(lms[mp_idx, 1] * (H - 1)), 2, H - 3))
-                    pc = conf_np[s_idx, py - 2:py + 3, px - 2:px + 3]
-                    pp = pts_np[s_idx, py - 2:py + 3, px - 2:px + 3]
-                    ok_p = (pc >= max(1.0, conf_thresh * 0.9)) & np.isfinite(pp).all(axis=-1)
-                    if np.any(ok_p):
-                        nose_pts.append(pp[ok_p])
-                if nose_pts:
-                    dense_face_pts.append(np.vstack(nose_pts))
 
         if len(src_lm_pts) < 4:
             raise RuntimeError("3D yüz hizalaması için yeterli güvenilir nokta çıkarılamadı.")
@@ -320,13 +307,13 @@ class KatanReconstructor:
         # Move tensors to CUDA for sub-2-second optimization
         dev = self.device
         v_tpl_t = torch.tensor(v_tpl, dtype=torch.float32, device=dev)
-        n_shape = min(120, int(self.flame["shape_dirs"].shape[2]))
+        n_shape = min(64, int(self.flame["shape_dirs"].shape[2]))
         shapedirs_t = torch.tensor(self.flame["shape_dirs"][:, :, :n_shape], dtype=torch.float32, device=dev)
         lm_obs_t = torch.tensor(lm_aligned, dtype=torch.float32, device=dev)
         lm_idx_t = torch.tensor(dst_idx, dtype=torch.long, device=dev)
-        # Boost landmark weight on nasal bridge/tip so personalized nose projection isn't flattened
-        is_nose_lm = v_tpl[dst_idx, 2] > 0.040
-        w_lm_boosted = np.where(is_nose_lm, w_lm * 2.8, w_lm)
+        # Moderate boost on nasal bridge/tip landmarks without overwhelming eye/mouth balance
+        is_nose_lm = v_tpl[dst_idx, 2] > 0.042
+        w_lm_boosted = np.where(is_nose_lm, w_lm * 1.8, w_lm)
         lm_w_t = torch.tensor(w_lm_boosted, dtype=torch.float32, device=dev).unsqueeze(-1)
         dense_t = torch.tensor(dense_aligned, dtype=torch.float32, device=dev)
 
@@ -335,7 +322,7 @@ class KatanReconstructor:
         edge_u_t = torch.tensor(self.edge_u, dtype=torch.long, device=dev)
         edge_v_t = torch.tensor(self.edge_v, dtype=torch.long, device=dev)
 
-        # Stage 1: Global FLAME shape betas + fine alignment refinement
+        # Stage 1: Global FLAME shape betas + fine alignment refinement (clamped to +/-3 std so eyelids/lips never fold)
         beta = torch.zeros(n_shape, dtype=torch.float32, device=dev, requires_grad=True)
         d_scale = torch.tensor(1.0, dtype=torch.float32, device=dev, requires_grad=True)
         d_trans = torch.zeros(3, dtype=torch.float32, device=dev, requires_grad=True)
@@ -356,10 +343,13 @@ class KatanReconstructor:
             # Robust Huber-like clamp (ignore background outliers > 18 mm)
             loss_chamfer = torch.mean(torch.clamp(min_d, max=0.018) ** 2)
 
-            loss_reg = 1.2e-4 * torch.mean(beta ** 2)
-            loss = 12.0 * loss_lm + 24.0 * loss_chamfer + loss_reg
+            loss_reg = 8e-4 * torch.mean(beta ** 2)
+            loss = 10.0 * loss_lm + 25.0 * loss_chamfer + loss_reg
             loss.backward()
             opt1.step()
+            with torch.no_grad():
+                beta.clamp_(-3.0, 3.0)
+                d_scale.clamp_(0.7, 1.4)
 
         with torch.no_grad():
             s_final = float(s0 * d_scale.item())
@@ -369,14 +359,12 @@ class KatanReconstructor:
             dense_final_t = (dense_t * d_scale + d_trans[None, :]).detach()
             lm_final_t = (lm_obs_t * d_scale + d_trans[None, :]).detach()
 
-        # Stage 2: Non-rigid face & personalized nose refinement (preserves exact FLAME topology)
+        # Stage 2: Smooth non-rigid refinement (strong Laplacian edge rigidity prevents triangle crumpling)
         offset = torch.zeros_like(verts_stage1, requires_grad=True)
-
-        # Base edge vectors from global FLAME shape preserve natural nose bridge curvature
         base_edge_diff = verts_stage1[edge_u_t] - verts_stage1[edge_v_t]
 
-        opt2 = torch.optim.Adam([offset], lr=0.0018)
-        for _ in range(70):
+        opt2 = torch.optim.Adam([offset], lr=0.0014)
+        for _ in range(65):
             opt2.zero_grad()
             cur_verts = verts_stage1 + offset * freedom
 
@@ -388,20 +376,21 @@ class KatanReconstructor:
             dists = torch.cdist(dense_final_t.unsqueeze(0), face_v.unsqueeze(0)).squeeze(0)
             d_obs_to_mesh, _ = dists.min(dim=1)
             d_mesh_to_obs, _ = dists.min(dim=0)
-            # Only pull mesh points that actually have nearby observations (< 15 mm)
             valid_m = d_mesh_to_obs < 0.015
             loss_fit = torch.mean(torch.clamp(d_obs_to_mesh, max=0.015) ** 2)
             if valid_m.any():
                 loss_fit = loss_fit + 0.6 * torch.mean(d_mesh_to_obs[valid_m] ** 2)
 
-            # Edge-length rigidity keeps bridge crisp and prevents VGGT depth flattening
+            # Strong edge-length rigidity keeps eyelids, nostrils & lips smooth without self-intersection
             cur_edge_diff = cur_verts[edge_u_t] - cur_verts[edge_v_t]
             loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
             loss_mag = torch.mean((offset * freedom) ** 2)
 
-            loss = 10.0 * loss_lm + 20.0 * loss_fit + 65.0 * loss_smooth + 0.85 * loss_mag
+            loss = 6.0 * loss_lm + 18.0 * loss_fit + 115.0 * loss_smooth + 1.4 * loss_mag
             loss.backward()
             opt2.step()
+            with torch.no_grad():
+                offset.clamp_(-0.012, 0.012)
 
         with torch.no_grad():
             fitted_verts = (verts_stage1 + offset * freedom).cpu().numpy().astype(np.float64)
@@ -626,15 +615,15 @@ class KatanReconstructor:
             vv = np.clip(np.round(vp[:, 1] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
             depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
             np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
-            depth_min = cv2.erode(depth_grid, np.ones((3, 3), np.uint8))
+            depth_min = cv2.erode(depth_grid, np.ones((5, 5), np.uint8))
 
             iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
             iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
-            occ_w = np.clip((depth_min[iv_sq, iu_sq] + 0.020 - z_cam) / 0.012, 0.0, 1.0)
+            occ_w = np.clip((depth_min[iv_sq, iu_sq] + 0.022 - z_cam) / 0.012, 0.0, 1.0)
             not_occluded = occ_w > 0.02
 
             is_frontal = abs(info.yaw_deg) < 16.0
-            cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.28
+            cos_min = np.where(el_smooth > 0.15, 0.16, 0.28) if is_frontal else 0.28
             valid = (
                 (cos_theta > cos_min)
                 & (z_cam > 0.05)
@@ -683,7 +672,7 @@ class KatanReconstructor:
             # Smooth high-exponent view weighting + strict single-shot frontal lock on eyes/lips
             frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
             video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
-            eff_cos = np.maximum(cos_theta[valid], 0.35 * el_smooth[valid]) if is_frontal else np.maximum(cos_theta[valid], 0.0)
+            eff_cos = np.maximum(cos_theta[valid], 0.25 * el_smooth[valid]) if is_frontal else np.maximum(cos_theta[valid], 0.0)
             w = (eff_cos ** 4.8) * frontal_boost * video_factor * hull_w[valid] * collar_w[valid] * occ_w[valid]
             if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
                 w *= 1.0 - 0.99 * el_smooth[valid] * ref_valid_mask[valid].astype(np.float64)
@@ -705,14 +694,14 @@ class KatanReconstructor:
         tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
         tex_mask[ys[hit], xs[hit]] = 255
         # Close tiny internal triangle/raster seams first
-        closed_mask = cv2.morphologyEx(tex_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        closed_mask = cv2.morphologyEx(tex_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
         pinholes = closed_mask - tex_mask
         if np.any(pinholes > 0):
             tex = cv2.inpaint(tex, pinholes, 5, cv2.INPAINT_TELEA)
             tex_mask = closed_mask
 
         # Trim noisy fringe edge before smooth Voronoi-to-skin extrapolation
-        clean_mask = cv2.erode(tex_mask, np.ones((13, 13), np.uint8))
+        clean_mask = cv2.erode(tex_mask, np.ones((9, 9), np.uint8))
         if not np.any(clean_mask > 0):
             clean_mask = tex_mask
 
@@ -813,7 +802,7 @@ class KatanReconstructor:
             s_align,
             r_align,
             t_align,
-            tex_size=1536,
+            tex_size=1024,
             num_still_views=num_still_views,
         )
         morphs = compute_nose_morph_targets(aligned_verts_m)
