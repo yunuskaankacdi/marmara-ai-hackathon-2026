@@ -1081,7 +1081,7 @@ class KatanReconstructor:
           & (v_hd >= 1.0)
           & (v_hd < oh - 2.0)
       )
-      valid = (
+      face_valid = (
           (cos_theta > cos_min)
           & in_bounds
           & inside_face_hull
@@ -1089,6 +1089,14 @@ class KatanReconstructor:
           & not_occluded
           & (~is_eyeball_tri)
       )
+      eyeball_valid = (
+          is_eyeball_tri
+          & is_frontal
+          & (idx_cam < still_cutoff)
+          & (cos_theta > 0.08)
+          & in_bounds
+      )
+      valid = face_valid | eyeball_valid
       if not np.any(valid):
         continue
 
@@ -1125,7 +1133,7 @@ class KatanReconstructor:
           cam_full[valid] = sampled_rgb
           ref_med = np.median(ref_rgb_full[overlap], axis=0)
           cam_med = np.median(cam_full[overlap], axis=0)
-          gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.78, 1.28)
+          gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.72, 1.42)
           sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
 
       frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
@@ -1355,6 +1363,7 @@ class KatanReconstructor:
     extrap_weight = np.exp(-((dist_out.astype(np.float32) / 34.0) ** 1.3))[
         ..., None
     ]
+    extrap_weight[z3d_map < -0.025] = 0.0
     outer_fill = extrap_smooth * extrap_weight + bg * (1.0 - extrap_weight)
 
     dist_in = cv2.distanceTransform(clean_mask, cv2.DIST_L2, 5).astype(
