@@ -36,7 +36,11 @@ export function computeAnatomicalMetrics(
     landmarks.pronasale,
   );
 
-  const columellaRef = landmarks.columella ?? landmarks.pronasale;
+  const rawCol = landmarks.columella ?? landmarks.pronasale;
+  const columellaRef =
+    dist3Mm(rawCol, landmarks.subnasale, unitScaleMm) > 2.0
+      ? rawCol
+      : landmarks.pronasale;
   const nasolabialAngleDeg = sagittalAngleDeg(
     columellaRef,
     landmarks.subnasale,

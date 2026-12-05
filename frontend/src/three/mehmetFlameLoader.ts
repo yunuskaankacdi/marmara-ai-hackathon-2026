@@ -126,7 +126,7 @@ export function extractFlameLandmarksFromVertices(verts: Vec3Tuple[]): Landmarks
     upper_lip: verts[3801] ?? findNearestVertex(verts, [tx, ty - 0.022, tz - 0.016]),
     alar_left: verts[3831] ?? findNearestVertex(verts, [tx + 0.016, ty - 0.004, tz - 0.016]),
     alar_right: verts[3627] ?? findNearestVertex(verts, [tx - 0.016, ty - 0.004, tz - 0.016]),
-    columella: findNearestVertex(verts, [tx, ty - 0.006, tz - 0.008]),
+    columella: verts[3571] ?? findNearestVertex(verts, [tx, ty - 0.006, tz - 0.008]),
   };
 }
 

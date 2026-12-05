@@ -64,7 +64,7 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
   const [activeView, setActiveView] = useState<ViewId>('front');
   const [viewTriggerSeq, setViewTriggerSeq] = useState(0);
   const [autoCamera, setAutoCamera] = useState(true);
-  const [deformerMode, setDeformerMode] = useState<DeformerMode>('hybrid');
+  const [deformerMode, setDeformerMode] = useState<DeformerMode>('procedural');
   const [hasMorphTargets, setHasMorphTargets] = useState(
     Boolean(reconstruction.morph_targets && Object.keys(reconstruction.morph_targets).length > 0),
   );
