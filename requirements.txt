@@ -1,0 +1,7 @@
+google-genai>=2.30.1
+fastapi
+uvicorn
+pydantic
+python-dotenv
+supabase
+httpx
