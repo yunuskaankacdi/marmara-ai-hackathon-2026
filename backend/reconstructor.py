@@ -556,7 +556,9 @@ class KatanReconstructor:
     if dev == "cuda":
       torch.cuda.empty_cache()
 
-    return fitted_verts, s_final, r_final, t_final@staticmethod
+    return fitted_verts, s_final, r_final, t_final
+
+  @staticmethod
   def _build_hair_and_head_mask_hd(
       bgr: np.ndarray,
       lms_hd: np.ndarray,
