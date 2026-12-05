@@ -40,6 +40,7 @@ export class NoseDeformer {
   private readonly supratipPoint: THREE.Vector3;
   private readonly columellaPoint: THREE.Vector3;
   private readonly rhinionDeviationMm: number;
+  private readonly landmarkNearestIdx: Partial<Record<keyof Landmarks3D, number>> = {};
 
   constructor(
     mesh: THREE.Mesh,
@@ -96,6 +97,27 @@ export class NoseDeformer {
       : new THREE.Vector3().lerpVectors(subnasale, pronasale, 0.45);
 
     this.rhinionDeviationMm = (rhinion.x - this.midlineX) * this.unitScaleMm;
+
+    if (this.morphTargets && Object.keys(this.morphTargets).length > 0) {
+      const entries = Object.entries(baseLandmarks) as Array<[keyof Landmarks3D, Vec3Tuple | undefined]>;
+      for (const [key, pt] of entries) {
+        if (!pt) continue;
+        let bestIdx = 0;
+        let bestDistSq = Infinity;
+        for (let i = 0; i < this.vertexCount; i++) {
+          const idx = i * 3;
+          const dx = this.basePositions[idx] - pt[0];
+          const dy = this.basePositions[idx + 1] - pt[1];
+          const dz = this.basePositions[idx + 2] - pt[2];
+          const dSq = dx * dx + dy * dy + dz * dz;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestIdx = i;
+          }
+        }
+        this.landmarkNearestIdx[key] = bestIdx;
+      }
+    }
   }
 
   /**
@@ -310,17 +332,32 @@ export class NoseDeformer {
     posArr.set(this.basePositions);
 
     // Apply any backend-provided morph deltas first
+    const morphLandmarkDeltas: Partial<Record<keyof Landmarks3D, Vec3Tuple>> = {};
     if (this.morphTargets) {
       for (const [toolKey, target] of Object.entries(this.morphTargets)) {
         const val = values[toolKey as NoseToolId];
         if (!target || Math.abs(val) < 1e-4) continue;
         const { indices, deltas_per_unit } = target;
         for (let i = 0; i < indices.length; i++) {
-          const vi = indices[i] * 3;
+          const vertIdx = indices[i];
+          if (vertIdx < 0 || vertIdx >= this.vertexCount) continue;
+          const vi = vertIdx * 3;
           posArr[vi] += deltas_per_unit[i * 3] * val;
           posArr[vi + 1] += deltas_per_unit[i * 3 + 1] * val;
           posArr[vi + 2] += deltas_per_unit[i * 3 + 2] * val;
         }
+      }
+
+      for (const [key, vertIdx] of Object.entries(this.landmarkNearestIdx) as Array<
+        [keyof Landmarks3D, number | undefined]
+      >) {
+        if (vertIdx === undefined) continue;
+        const vi = vertIdx * 3;
+        morphLandmarkDeltas[key] = [
+          posArr[vi] - this.basePositions[vi],
+          posArr[vi + 1] - this.basePositions[vi + 1],
+          posArr[vi + 2] - this.basePositions[vi + 2],
+        ];
       }
     }
 
@@ -353,23 +390,28 @@ export class NoseDeformer {
 
     this.updateHeatmapColors(showHeatmap);
 
-    // Compute deformed 3D landmarks for live measurement lines
-    const deformLandmark = (pt: Vec3Tuple): Vec3Tuple => {
+    // Compute deformed 3D landmarks for live measurement lines (supports both RBF and backend morphTargets)
+    const deformLandmark = (key: keyof Landmarks3D, pt: Vec3Tuple): Vec3Tuple => {
       const [dx, dy, dz] = this.computeAnatomicalPointDelta(pt[0], pt[1], pt[2], values);
-      return [pt[0] + dx, pt[1] + dy, pt[2] + dz];
+      const md = morphLandmarkDeltas[key];
+      return [
+        pt[0] + dx + (md ? md[0] : 0),
+        pt[1] + dy + (md ? md[1] : 0),
+        pt[2] + dz + (md ? md[2] : 0),
+      ];
     };
 
     return {
-      glabella: deformLandmark(this.baseLandmarks.glabella),
-      sellion: deformLandmark(this.baseLandmarks.sellion),
-      rhinion: deformLandmark(this.baseLandmarks.rhinion),
-      pronasale: deformLandmark(this.baseLandmarks.pronasale),
-      subnasale: deformLandmark(this.baseLandmarks.subnasale),
-      upper_lip: deformLandmark(this.baseLandmarks.upper_lip),
-      alar_left: deformLandmark(this.baseLandmarks.alar_left),
-      alar_right: deformLandmark(this.baseLandmarks.alar_right),
+      glabella: deformLandmark('glabella', this.baseLandmarks.glabella),
+      sellion: deformLandmark('sellion', this.baseLandmarks.sellion),
+      rhinion: deformLandmark('rhinion', this.baseLandmarks.rhinion),
+      pronasale: deformLandmark('pronasale', this.baseLandmarks.pronasale),
+      subnasale: deformLandmark('subnasale', this.baseLandmarks.subnasale),
+      upper_lip: deformLandmark('upper_lip', this.baseLandmarks.upper_lip),
+      alar_left: deformLandmark('alar_left', this.baseLandmarks.alar_left),
+      alar_right: deformLandmark('alar_right', this.baseLandmarks.alar_right),
       columella: this.baseLandmarks.columella
-        ? deformLandmark(this.baseLandmarks.columella)
+        ? deformLandmark('columella', this.baseLandmarks.columella)
         : undefined,
     };
   }
