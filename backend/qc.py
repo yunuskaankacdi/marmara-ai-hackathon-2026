@@ -18,6 +18,30 @@ from pillow_heif import register_heif_opener
 register_heif_opener()
 
 
+def extract_exif_focal_px(raw_bytes: bytes, img_w: int, img_h: int) -> Optional[float]:
+    """Estimate focal length in pixels from EXIF (FocalLengthIn35mmFilm or FocalLength)."""
+    if not raw_bytes:
+        return None
+    try:
+        pil_img = Image.open(io.BytesIO(raw_bytes))
+        exif = pil_img.getexif()
+        if not exif:
+            return None
+        # 41989 = FocalLengthIn35mmFilm (35mm full frame width = 36mm)
+        f35 = exif.get(41989)
+        if f35 is None:
+            exif_ifd = exif.get_ifd(0x8769)
+            if exif_ifd:
+                f35 = exif_ifd.get(41989)
+        if f35 is not None:
+            f35_val = float(f35)
+            if 12.0 <= f35_val <= 120.0:
+                return (f35_val / 36.0) * float(max(img_w, img_h))
+    except Exception:
+        pass
+    return None
+
+
 def decode_image_bytes_to_bgr(raw_bytes: bytes, max_side: int = 1600) -> Optional[np.ndarray]:
     """Decode JPG/PNG/WEBP/HEIC bytes with EXIF orientation fix into BGR numpy array."""
     if not raw_bytes:

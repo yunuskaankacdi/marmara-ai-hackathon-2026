@@ -1362,6 +1362,8 @@ class KatanReconstructor:
       video_path: Optional[Path],
       out_dir: Path,
       job_id: str,
+      use_v2: Optional[bool] = None,
+      exif_focals: Optional[Dict[str, float]] = None,
   ) -> dict:
     t_start = time.perf_counter()
 
@@ -1426,10 +1428,37 @@ class KatanReconstructor:
         conf_np,
         num_still_views=num_still_views,
     )
-    fitted_verts_m, s_align, r_align, t_align = self._fit_flame_to_vggt(
-        src_lm, dst_idx, w_lm, dense_vggt
-    )
+    v2_enabled = (os.getenv("KATAN_PIPELINE_V2", "1") == "1") if use_v2 is None else bool(use_v2)
+    geometry_metrics: dict = {"pipeline_version": "v1"}
+    if v2_enabled:
+      from backend.pipeline_v2 import fit_geometry_v2
 
+      exif_list = [exif_focals.get(s) if exif_focals else None for s in used_slot_names]
+      fitted_verts_m, s_align, r_align, t_align, cam_poses_v2, geometry_metrics = fit_geometry_v2(
+          self.flame,
+          self.edge_u,
+          self.edge_v,
+          orig_bgr_list,
+          sq_metas,
+          sq_analyses,
+          extri,
+          intri,
+          src_lm,
+          dst_idx,
+          w_lm,
+          dense_vggt,
+          MP_TO_FLAME_LANDMARKS,
+          slot_names=used_slot_names,
+          exif_focals_px=exif_list,
+      )
+      self._last_cam_poses_v2 = cam_poses_v2
+    else:
+      fitted_verts_m, s_align, r_align, t_align = self._fit_flame_to_vggt(
+          src_lm, dst_idx, w_lm, dense_vggt
+      )
+      self._last_cam_poses_v2 = None
+
+    self._last_fitted_verts_m = fitted_verts_m
     aligned_verts_m, scale_meta = align_and_scale_vertices(fitted_verts_m)
     landmarks_3d = extract_anatomical_landmarks(aligned_verts_m)
     t_geom_ms = int((time.perf_counter() - t1) * 1000)
@@ -1468,6 +1497,10 @@ class KatanReconstructor:
     t_total_ms = int((time.perf_counter() - t_start) * 1000)
 
     warnings = [i["message_tr"] for i in issues if i["level"] == "warning"]
+    if geometry_metrics.get("safety_fallback"):
+      warnings.append(
+          f"Güvenlik kontrolü nedeniyle yerel burun ofseti atlandı (Stage-1 şekli korundu): {geometry_metrics.get('safety_reason', '')}"
+      )
 
     return {
         "job_id": job_id,
@@ -1483,4 +1516,5 @@ class KatanReconstructor:
         },
         "video_frames_used": video_frames_used,
         "warnings": warnings,
+        "geometry_metrics": geometry_metrics,
     }

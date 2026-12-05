@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -13,7 +13,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from backend.qc import decode_image_bytes_to_bgr
+from backend.qc import decode_image_bytes_to_bgr, extract_exif_focal_px
 from backend.reconstructor import KatanReconstructor
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,11 +39,20 @@ def get_reconstructor() -> KatanReconstructor:
     return _reconstructor
 
 
-async def _decode_upload_bgr(upload: Optional[UploadFile]) -> Optional[np.ndarray]:
+async def _decode_upload_bgr_and_focal(upload: Optional[UploadFile]) -> Tuple[Optional[np.ndarray], Optional[float]]:
     if upload is None:
-        return None
+        return None, None
     raw = await upload.read()
-    return decode_image_bytes_to_bgr(raw, max_side=1600)
+    bgr = decode_image_bytes_to_bgr(raw, max_side=1600)
+    if bgr is None:
+        return None, None
+    oh, ow = bgr.shape[:2]
+    return bgr, extract_exif_focal_px(raw, ow, oh)
+
+
+async def _decode_upload_bgr(upload: Optional[UploadFile]) -> Optional[np.ndarray]:
+    bgr, _ = await _decode_upload_bgr_and_focal(upload)
+    return bgr
 
 
 @app.get("/api/health")
@@ -101,6 +110,7 @@ async def reconstruct(
 
     try:
         images: Dict[str, np.ndarray] = {}
+        exif_focals: Dict[str, float] = {}
         for slot, up in (
             ("front", front),
             ("oblique_right", oblique_right),
@@ -109,14 +119,18 @@ async def reconstruct(
             ("profile_left", profile_left),
             ("bottom", bottom),
         ):
-            img = await _decode_upload_bgr(up)
+            img, f_px = await _decode_upload_bgr_and_focal(up)
             if img is not None:
                 images[slot] = img
+                if f_px is not None:
+                    exif_focals[slot] = f_px
         if extra_photos:
             for idx, up in enumerate(extra_photos):
-                img = await _decode_upload_bgr(up)
+                img, f_px = await _decode_upload_bgr_and_focal(up)
                 if img is not None:
                     images[f"extra_{idx}"] = img
+                    if f_px is not None:
+                        exif_focals[f"extra_{idx}"] = f_px
 
         if video is not None:
             raw_v = await video.read()
@@ -125,7 +139,7 @@ async def reconstruct(
                 video_path = tmp_dir / f"input{ext}"
                 video_path.write_bytes(raw_v)
 
-        result = rec.reconstruct(images, video_path, JOBS_DIR / job_id, job_id)
+        result = rec.reconstruct(images, video_path, JOBS_DIR / job_id, job_id, exif_focals=exif_focals)
         return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
