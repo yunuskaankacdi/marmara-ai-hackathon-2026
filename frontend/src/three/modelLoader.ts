@@ -92,7 +92,9 @@ function upgradeToClinicalSkinMaterial(mat: THREE.Material): THREE.Material {
     sheenRoughness: 0.88,
     sheenColor: new THREE.Color('#ffe5d6'),
     clearcoat: 0.0,
-    side: mat.side,
+    side: THREE.FrontSide,
+    depthWrite: true,
+    depthTest: true,
     vertexColors: mat.vertexColors,
   });
   if (phys.map) {
@@ -104,15 +106,24 @@ function upgradeToClinicalSkinMaterial(mat: THREE.Material): THREE.Material {
   return phys;
 }
 
+function enforceFrontSideDepth(mat: THREE.Material): THREE.Material {
+  const upgraded = upgradeToClinicalSkinMaterial(mat);
+  upgraded.side = THREE.FrontSide;
+  upgraded.depthWrite = true;
+  upgraded.depthTest = true;
+  upgraded.needsUpdate = true;
+  return upgraded;
+}
+
 function normalizeMaterialForSkin(root: THREE.Object3D): void {
   root.traverse((child) => {
     if (child instanceof THREE.Mesh) {
       child.castShadow = true;
       child.receiveShadow = true;
       if (Array.isArray(child.material)) {
-        child.material = child.material.map((m) => upgradeToClinicalSkinMaterial(m));
+        child.material = child.material.map((m) => enforceFrontSideDepth(m));
       } else if (child.material) {
-        child.material = upgradeToClinicalSkinMaterial(child.material);
+        child.material = enforceFrontSideDepth(child.material);
       }
     }
   });
