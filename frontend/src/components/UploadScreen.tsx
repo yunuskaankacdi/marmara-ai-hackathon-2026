@@ -131,8 +131,11 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
     const clientIssues: string[] = [];
 
     if (slotConfig.kind === 'image') {
-      if (!file.type.startsWith('image/')) {
-        clientIssues.push('Lütfen JPG, PNG veya WebP formatında bir fotoğraf seçin.');
+      const isAllowedImage =
+        file.type.startsWith('image/') ||
+        /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name);
+      if (!isAllowedImage) {
+        clientIssues.push('Lütfen JPG, PNG, WebP veya HEIC formatında bir fotoğraf seçin.');
       } else {
         const dims = await readImageDimensions(previewUrl);
         if (dims.width > 0 && (dims.width < 360 || dims.height < 360)) {
@@ -335,7 +338,15 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
           {state.previewUrl ? (
             slot.kind === 'image' ? (
               <div className="preview-wrap">
-                <img src={state.previewUrl} alt={slot.label} className="preview-img" />
+                {state.width === 0 && /\.(heic|heif)$/i.test(state.file?.name || '') ? (
+                  <div className="heic-fallback">
+                    <CheckCircle2 size={24} className="text-teal" />
+                    <span>{state.file?.name}</span>
+                    <small>HEIC hazır · Sunucuda çözümlenecek</small>
+                  </div>
+                ) : (
+                  <img src={state.previewUrl} alt={slot.label} className="preview-img" />
+                )}
                 {state.width ? (
                   <span className="preview-meta">
                     {state.width}×{state.height}px
