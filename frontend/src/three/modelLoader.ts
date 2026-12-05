@@ -45,6 +45,23 @@ function cloneMeshDeep(sourceRoot: THREE.Object3D): THREE.Group {
   return clone as THREE.Group;
 }
 
+function bakeWorldTransforms(root: THREE.Object3D): void {
+  root.updateMatrixWorld(true);
+  root.traverse((child) => {
+    if (child instanceof THREE.Mesh && child.geometry) {
+      child.geometry = child.geometry.clone();
+      child.geometry.applyMatrix4(child.matrixWorld);
+    }
+  });
+  root.traverse((child) => {
+    child.position.set(0, 0, 0);
+    child.quaternion.identity();
+    child.scale.set(1, 1, 1);
+    child.updateMatrix();
+  });
+  root.updateMatrixWorld(true);
+}
+
 function normalizeMaterialForSkin(root: THREE.Object3D): void {
   root.traverse((child) => {
     if (child instanceof THREE.Mesh) {
@@ -97,6 +114,7 @@ export async function loadHeadPairFromResult(
   const loader = new GLTFLoader();
   const gltf = await loader.loadAsync(result.model_url);
   const root = gltf.scene;
+  bakeWorldTransforms(root);
   normalizeMaterialForSkin(root);
 
   const primary = findPrimaryMesh(root);
@@ -145,6 +163,7 @@ export async function createLocalGlbReconstructionResult(
   const objectUrl = URL.createObjectURL(file);
   const loader = new GLTFLoader();
   const gltf = await loader.loadAsync(objectUrl);
+  bakeWorldTransforms(gltf.scene);
   const primary = findPrimaryMesh(gltf.scene);
   if (!primary) {
     URL.revokeObjectURL(objectUrl);

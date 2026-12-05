@@ -120,7 +120,7 @@ export async function requestReconstruction(
     source: 'backend',
     model_url: resolveAssetUrl(data.model_url),
     morph_targets: morphTargets,
-    unit_scale_mm: data.unit_scale_mm || 1000,
+    unit_scale_mm: data.unit_scale_mm || 0,
     head_center: data.head_center || [0, 0, 0],
   };
 }
