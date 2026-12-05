@@ -8,6 +8,12 @@ const STORAGE_KEY = 'katan_backend_base_url';
 
 export function getStoredBackendUrl(): string {
   try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('backend')) {
+      const fromQuery = (params.get('backend') ?? '').trim().replace(/\/+$/, '');
+      localStorage.setItem(STORAGE_KEY, fromQuery);
+      return fromQuery;
+    }
     return localStorage.getItem(STORAGE_KEY) ?? '';
   } catch {
     return '';
