@@ -525,17 +525,22 @@ class KatanReconstructor:
         accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
         accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
-        # Dynamic subject-specific eye & mouth centers from fitted FLAME indices (exact eye-socket alignment)
-        eye_l_ctr = 0.5 * (verts_m[1033] + verts_m[2119])
-        eye_r_ctr = 0.5 * (verts_m[2382] + verts_m[3146])
+        # Dynamic subject-specific eye/brow, nostril-base & mouth centers from fitted FLAME indices
+        eye_l_ctr = 0.5 * (verts_m[1033] + verts_m[2119]) + np.array([0.0, 0.005, 0.0])
+        eye_r_ctr = 0.5 * (verts_m[2382] + verts_m[3146]) + np.array([0.0, 0.005, 0.0])
+        nostril_ctr = verts_m[3552]
         mouth_ctr = 0.5 * (verts_m[1717] + verts_m[2834])
 
         d_eye_l = np.linalg.norm(
-            (pts_uv - eye_l_ctr[None, :]) / np.array([[0.022, 0.015, 0.028]]),
+            (pts_uv - eye_l_ctr[None, :]) / np.array([[0.024, 0.022, 0.028]]),
             axis=1,
         )
         d_eye_r = np.linalg.norm(
-            (pts_uv - eye_r_ctr[None, :]) / np.array([[0.022, 0.015, 0.028]]),
+            (pts_uv - eye_r_ctr[None, :]) / np.array([[0.024, 0.022, 0.028]]),
+            axis=1,
+        )
+        d_nostril = np.linalg.norm(
+            (pts_uv - nostril_ctr[None, :]) / np.array([[0.022, 0.014, 0.022]]),
             axis=1,
         )
         d_mouth = np.linalg.norm(
@@ -545,6 +550,7 @@ class KatanReconstructor:
         el_smooth = np.maximum.reduce([
             np.exp(-1.5 * (d_eye_l ** 2)),
             np.exp(-1.5 * (d_eye_r ** 2)),
+            np.exp(-1.5 * (d_nostril ** 2)),
             np.exp(-1.5 * (d_mouth ** 2)),
         ])
 
@@ -709,7 +715,7 @@ class KatanReconstructor:
             not_occluded = occ_w > 0.02
 
             is_frontal = abs(info.yaw_deg) < 16.0
-            cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.28
+            cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.35
             in_bounds = (
                 (z_cam > 0.05)
                 & (u_hd >= 1.0) & (u_hd < ow - 2.0)
