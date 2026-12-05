@@ -55,6 +55,15 @@ export const MEDIA_SLOTS: MediaSlotConfig[] = [
     hint: 'Tam yandan sol profil. Simetri ve burun ucu açısını güçlendirir.',
   },
   {
+    id: 'bottom',
+    label: 'Alttan (Burun Tabanı)',
+    angleLabel: 'Bazal',
+    required: false,
+    accept: 'image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif',
+    kind: 'image',
+    hint: 'Çene hafif yukarı kalkık, burun delikleri ve taban simetrisi net.',
+  },
+  {
     id: 'video',
     label: 'Kısa Video',
     angleLabel: '5–10 sn',

@@ -44,8 +44,15 @@ const INITIAL_SLOTS: Record<MediaSlotId, UploadedSlotState> = {
   oblique_left: { file: null, previewUrl: null, clientIssues: [] },
   profile_right: { file: null, previewUrl: null, clientIssues: [] },
   profile_left: { file: null, previewUrl: null, clientIssues: [] },
+  bottom: { file: null, previewUrl: null, clientIssues: [] },
   video: { file: null, previewUrl: null, clientIssues: [] },
 };
+
+interface ExtraPhotoItem {
+  id: string;
+  file: File;
+  previewUrl: string;
+}
 
 const PIPELINE_STEPS = [
   'Yüz noktaları ve poz açısı doğrulanıyor (MediaPipe)',
@@ -87,8 +94,10 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
   const [pipelineStepIdx, setPipelineStepIdx] = useState(0);
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [extraPhotos, setExtraPhotos] = useState<ExtraPhotoItem[]>([]);
 
   const glbInputRef = useRef<HTMLInputElement | null>(null);
+  const extraInputRef = useRef<HTMLInputElement | null>(null);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -234,8 +243,9 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
     }, 100);
 
     try {
+      const extraPhotoFiles = extraPhotos.map((p) => p.file);
       // Optional quick validation step if backend implements /api/validate-media
-      const validation = await validateMediaOnBackend(fileMap, backendUrl);
+      const validation = await validateMediaOnBackend(fileMap, backendUrl, extraPhotoFiles);
       if (validation && !validation.valid) {
         setIssues(validation.issues);
         setErrorBanner(
@@ -247,7 +257,7 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
         setIssues(validation.issues);
       }
 
-      const result = await requestReconstruction(fileMap, backendUrl);
+      const result = await requestReconstruction(fileMap, backendUrl, extraPhotoFiles);
       const clientElapsed = Math.round(performance.now() - startedAt);
       onModelReady({
         ...result,
@@ -271,6 +281,44 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
       }
       setIsProcessing(false);
     }
+  };
+
+  const handleAddExtraPhotos = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    setErrorBanner(null);
+    const added: ExtraPhotoItem[] = [];
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      if (!f) continue;
+      const isAllowed =
+        f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name);
+      if (!isAllowed) continue;
+      added.push({
+        id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+        file: f,
+        previewUrl: URL.createObjectURL(f),
+      });
+    }
+    if (added.length > 0) {
+      setExtraPhotos((prev) => [...prev, ...added]);
+    }
+    e.target.value = '';
+  };
+
+  const handleRemoveExtraPhoto = (id: string) => {
+    setExtraPhotos((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  };
+
+  const handleClearExtraPhotos = () => {
+    setExtraPhotos((prev) => {
+      prev.forEach((p) => URL.revokeObjectURL(p.previewUrl));
+      return [];
+    });
   };
 
   const handleLoadLocalGlb = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -538,6 +586,64 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
           </div>
 
           <div className="upload-grid-3">{optionalSlots.map(renderSlotCard)}</div>
+
+          <div className="extra-photos-box">
+            <div className="extra-photos-head">
+              <div>
+                <strong>Ek Açılar / Saç &amp; Üst–Arka Fotoğraflar (Çoklu Seçim)</strong>
+                <p>
+                  Üstten, arkadan, saç çizgisi veya ara açılardan istediğiniz kadar ek fotoğraf
+                  ekleyebilirsiniz (<code>extra_photos</code>).
+                </p>
+              </div>
+              <div className="extra-photos-actions">
+                <input
+                  ref={extraInputRef}
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
+                  className="sr-only"
+                  onChange={handleAddExtraPhotos}
+                />
+                {extraPhotos.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={handleClearExtraPhotos}
+                  >
+                    Tümünü Temizle ({extraPhotos.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => extraInputRef.current?.click()}
+                >
+                  <Upload size={14} />
+                  <span>Ek Fotoğraf Ekle</span>
+                </button>
+              </div>
+            </div>
+
+            {extraPhotos.length > 0 && (
+              <div className="extra-photos-grid">
+                {extraPhotos.map((item) => (
+                  <div key={item.id} className="extra-photo-thumb">
+                    <img src={item.previewUrl} alt={item.file.name} />
+                    <button
+                      type="button"
+                      className="remove-slot-btn"
+                      title="Kaldır"
+                      onClick={() => handleRemoveExtraPhoto(item.id)}
+                    >
+                      <X size={13} />
+                    </button>
+                    <span className="extra-photo-name">{item.file.name}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </section>
 
         <div className="action-footer">

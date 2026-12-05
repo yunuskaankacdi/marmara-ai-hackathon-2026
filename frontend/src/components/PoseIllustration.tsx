@@ -68,6 +68,17 @@ export const PoseIllustration: React.FC<PoseIllustrationProps> = ({ slotId }) =>
           <circle cx="32" cy="34" r="1.8" fill="#0f766e" />
         </svg>
       );
+    case 'bottom':
+      return (
+        <svg viewBox="0 0 80 80" className="pose-svg" aria-hidden="true">
+          <circle cx="40" cy="40" r="36" fill="#f0fdfa" stroke="#99f6e4" strokeWidth="1.5" />
+          <ellipse cx="40" cy="44" rx="20" ry="18" fill="#ffffff" stroke="#0f766e" strokeWidth="2.2" />
+          <path d="M29 48 L40 27 L51 48 Q40 53 29 48 Z" fill="#f8fafc" stroke="#0f766e" strokeWidth="2" strokeLinejoin="round" />
+          <ellipse cx="35.5" cy="46" rx="2.6" ry="3.6" fill="#0f766e" />
+          <ellipse cx="44.5" cy="46" rx="2.6" ry="3.6" fill="#0f766e" />
+          <path d="M40 12 v9 M36 16 l4 -4 4 4" fill="none" stroke="#0ea5e9" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
     case 'video':
       return (
         <svg viewBox="0 0 80 80" className="pose-svg" aria-hidden="true">

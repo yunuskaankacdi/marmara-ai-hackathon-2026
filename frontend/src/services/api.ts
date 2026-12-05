@@ -48,16 +48,28 @@ export async function checkBackendHealth(baseUrl: string): Promise<boolean> {
   }
 }
 
-export async function validateMediaOnBackend(
+function buildMediaFormData(
   files: Partial<Record<MediaSlotId, File>>,
-  baseUrl: string,
-): Promise<ValidationResponse | null> {
+  extraPhotos: File[] = [],
+): FormData {
   const form = new FormData();
   for (const [slot, file] of Object.entries(files)) {
     if (file) {
       form.append(slot, file);
     }
   }
+  for (const extra of extraPhotos) {
+    form.append('extra_photos', extra);
+  }
+  return form;
+}
+
+export async function validateMediaOnBackend(
+  files: Partial<Record<MediaSlotId, File>>,
+  baseUrl: string,
+  extraPhotos: File[] = [],
+): Promise<ValidationResponse | null> {
+  const form = buildMediaFormData(files, extraPhotos);
   try {
     const res = await fetch(buildApiUrl('/api/validate-media', baseUrl), {
       method: 'POST',
@@ -73,13 +85,9 @@ export async function validateMediaOnBackend(
 export async function requestReconstruction(
   files: Partial<Record<MediaSlotId, File>>,
   baseUrl: string,
+  extraPhotos: File[] = [],
 ): Promise<ReconstructionResult> {
-  const form = new FormData();
-  for (const [slot, file] of Object.entries(files)) {
-    if (file) {
-      form.append(slot, file);
-    }
-  }
+  const form = buildMediaFormData(files, extraPhotos);
 
   const res = await fetch(buildApiUrl('/api/reconstruct', baseUrl), {
     method: 'POST',

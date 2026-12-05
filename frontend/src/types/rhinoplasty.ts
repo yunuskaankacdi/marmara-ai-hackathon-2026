@@ -32,6 +32,7 @@ export type MediaSlotId =
   | 'oblique_left'
   | 'profile_right'
   | 'profile_left'
+  | 'bottom'
   | 'video';
 
 export interface MediaSlotConfig {
