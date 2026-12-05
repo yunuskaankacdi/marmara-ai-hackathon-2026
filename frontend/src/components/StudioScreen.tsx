@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Columns2,
   Download,
   Eye,
   FileJson,
   FileSpreadsheet,
+  Film,
   Flame,
   ImageDown,
   Layers,
@@ -13,6 +15,7 @@ import {
   SlidersHorizontal,
   SplitSquareHorizontal,
   Timer,
+  X,
 } from 'lucide-react';
 import {
   CAMERA_PRESETS,
@@ -62,6 +65,7 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
   const [peekOriginal, setPeekOriginal] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [dismissedWarnings, setDismissedWarnings] = useState(false);
 
   const [beforeMetrics, setBeforeMetrics] = useState<AnatomicalMetricSnapshot | null>(null);
   const [afterMetrics, setAfterMetrics] = useState<AnatomicalMetricSnapshot | null>(null);
@@ -261,6 +265,13 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
             <Timer size={14} />
             <span>{totalSec} sn</span>
           </div>
+
+          {reconstruction.video_frames_used && reconstruction.video_frames_used > 0 ? (
+            <div className="video-bonus-chip" title="Kısa videodan seçilen en net ek kareler">
+              <Film size={13} />
+              <span>+{reconstruction.video_frames_used} Video (+5 Bonus)</span>
+            </div>
+          ) : null}
         </div>
 
         <div className="compare-tabs" role="group" aria-label="Karşılaştırma Modu">
@@ -365,6 +376,23 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
       </header>
 
       {exportStatus && <div className="export-toast">{exportStatus}</div>}
+
+      {!dismissedWarnings && reconstruction.warnings && reconstruction.warnings.length > 0 && (
+        <div className="studio-warnings-bar">
+          <div className="studio-warnings-text">
+            <AlertTriangle size={15} />
+            <span>{reconstruction.warnings.join(' · ')}</span>
+          </div>
+          <button
+            type="button"
+            className="icon-clear-btn"
+            title="Kapat"
+            onClick={() => setDismissedWarnings(true)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       <div className="studio-body">
         <div className="viewport-column">
