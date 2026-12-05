@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 from dotenv import load_dotenv
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 
 from backend.flame_model import (
     UNIT_SCALE_MM,
@@ -149,7 +150,12 @@ class KatanReconstructor:
                     f"VGGT model ağırlıkları henüz indiriliyor ({mb:.0f} MB / ~4790 MB). "
                     "Lütfen birkaç dakika sonra tekrar deneyin."
                 )
-            self._vggt = VGGT.from_pretrained(str(local_vggt)).to(self.device).eval()
+            # Load without depth_head/track_head overhead (~1.5 GB VRAM saved on 8 GB GPUs)
+            self._vggt = VGGT(enable_camera=True, enable_point=True, enable_depth=False, enable_track=False)
+            from safetensors.torch import load_file
+            sd = load_file(str(local_weights), device="cpu")
+            self._vggt.load_state_dict(sd, strict=False)
+            self._vggt = self._vggt.to(self.device).eval()
         else:
             self._vggt = VGGT.from_pretrained("facebook/VGGT-1B-Commercial").to(self.device).eval()
 
@@ -460,6 +466,10 @@ class KatanReconstructor:
         accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
         for idx_cam, (bgr, meta, info) in enumerate(zip(orig_bgr_list, sq_metas, sq_analyses)):
+            # Require verified face landmarks so background/ear-behind pixels never bleed onto the texture
+            if not info.ok or info.landmarks_2d is None:
+                continue
+
             ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
             K = intri_vggt[idx_cam]    # (3, 3) on 518x518 padded image
             R_cam = ext[:3, :3]
@@ -485,88 +495,132 @@ class KatanReconstructor:
             v_hd = v_sq / meta["scale"] - meta["top"]
             oh, ow = bgr.shape[:2]
 
-            # Build face-oval soft mask in HD coords when landmarks exist; fallback for extreme 90° profiles
-            if info.ok and info.landmarks_2d is not None:
-                lms_sq = info.landmarks_2d * meta["size"]
-                lms_hd_x = lms_sq[:, 0] / meta["scale"] - meta["left"]
-                lms_hd_y = lms_sq[:, 1] / meta["scale"] - meta["top"]
-                face_cx, face_cy = float(lms_hd_x.mean()), float(lms_hd_y.mean())
-                face_rx = max(30.0, float((lms_hd_x.max() - lms_hd_x.min()) * 0.72))
-                face_ry = max(40.0, float((lms_hd_y.max() - lms_hd_y.min()) * 0.78))
-                oval_d = ((u_hd - face_cx) / face_rx) ** 2 + ((v_hd - face_cy) / face_ry) ** 2
-            else:
-                oval_d = np.full_like(u_hd, 0.7)
+            # Build proportional MediaPipe convex-hull mask + soft interior feather in HD coords
+            lms_sq = info.landmarks_2d * meta["size"]
+            lms_hd = np.stack([
+                lms_sq[:, 0] / meta["scale"] - meta["left"],
+                lms_sq[:, 1] / meta["scale"] - meta["top"],
+            ], axis=1).astype(np.int32)
+            fw = max(20, int(lms_hd[:, 0].max() - lms_hd[:, 0].min()))
+            fh = max(20, int(lms_hd[:, 1].max() - lms_hd[:, 1].min()))
+            hull = cv2.convexHull(lms_hd)
+            # Work at 1/4 resolution: expand only slightly upward for forehead hairline, keep temples/jawline tight
+            ds = 4
+            dw, dh = max(16, (ow + ds - 1) // ds), max(16, (oh + ds - 1) // ds)
+            face_poly_ds = np.zeros((dh, dw), dtype=np.uint8)
+            hull_ds = np.round(hull / ds).astype(np.int32)
+            cv2.fillConvexPoly(face_poly_ds, hull_ds, 255)
+            # Slight upward forehead extension only (shift a copy up by ~5% face height), no lateral dilation into wall
+            up_shift = max(2, int((fh * 0.05) / ds))
+            hull_up = hull_ds.copy()
+            hull_up[:, :, 1] = np.maximum(0, hull_up[:, :, 1] - up_shift)
+            cv2.fillConvexPoly(face_poly_ds, hull_up, 255)
+            dist_in_ds = cv2.distanceTransform(face_poly_ds, cv2.DIST_L2, 5)
+            feather_px = max(8.0, min(fw, fh) * 0.08 / ds)
+            hull_weight_ds = np.clip(dist_in_ds / feather_px, 0.0, 1.0)
 
-            # Simple z-buffer occlusion test via rendered mesh vertices
+            iu_ds = np.clip(np.round(u_hd / ds).astype(np.int32), 0, dw - 1)
+            iv_ds = np.clip(np.round(v_hd / ds).astype(np.int32), 0, dh - 1)
+            hull_w = hull_weight_ds[iv_ds, iu_ds]
+            inside_face_hull = hull_w > 0.02
+
+            # Restrict texture projection to front/side head & upper-neck (never project shirt/collar or behind-head background)
+            above_collar = (pts_uv[:, 1] > -0.085) & (pts_uv[:, 2] > -0.025)
+
+            # Tight Z-buffer occlusion test via rendered mesh vertices
             vc = (verts_vggt_world @ R_cam.T) + t_cam[None, :]
             vp = vc @ K.T
             vu = np.clip(np.round(vp[:, 0] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
             vv = np.clip(np.round(vp[:, 1] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
             depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
             np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
-            # Dilate slightly so sparse 5023 vertices form a watertight occluder surface
-            depth_min = cv2.erode(depth_grid, np.ones((7, 7), np.uint8))
+            depth_min = cv2.erode(depth_grid, np.ones((5, 5), np.uint8))
 
             iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
             iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
-            not_occluded = z_cam <= (depth_min[iv_sq, iu_sq] + 0.045)
+            not_occluded = z_cam <= (depth_min[iv_sq, iu_sq] + 0.018)
 
             valid = (
-                (cos_theta > 0.18)
+                (cos_theta > 0.28)
                 & (z_cam > 0.05)
                 & (u_hd >= 1.0) & (u_hd < ow - 2.0)
                 & (v_hd >= 1.0) & (v_hd < oh - 2.0)
-                & (oval_d < 1.15)
+                & inside_face_hull
+                & above_collar
                 & not_occluded
             )
             if not np.any(valid):
                 continue
 
-            # Bilinear sample HD BGR -> RGB
-            map_x = u_hd[valid].astype(np.float32)
-            map_y = v_hd[valid].astype(np.float32)
-            sampled_bgr = cv2.remap(
+            # Bilinear sample HD BGR -> RGB using 2D UV grid (avoids OpenCV SHRT_MAX 1D row limit)
+            map_x_2d = np.full((tex_size, tex_size), -1.0, dtype=np.float32)
+            map_y_2d = np.full((tex_size, tex_size), -1.0, dtype=np.float32)
+            map_x_2d[ys[valid], xs[valid]] = u_hd[valid].astype(np.float32)
+            map_y_2d[ys[valid], xs[valid]] = v_hd[valid].astype(np.float32)
+            sampled_grid = cv2.remap(
                 bgr,
-                map_x.reshape(-1, 1),
-                map_y.reshape(-1, 1),
+                map_x_2d,
+                map_y_2d,
                 interpolation=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_REPLICATE,
-            ).reshape(-1, 3)
+            )
+            sampled_bgr = sampled_grid[ys[valid], xs[valid]]
             sampled_rgb = sampled_bgr[:, ::-1].astype(np.float64)
 
-            # View angle weight + gentle frontal priority for eyes/lips/nose bridge
-            frontal_boost = 1.45 if (info.ok and abs(info.yaw_deg) < 18.0) else (0.75 if not info.ok else 1.0)
-            w = (np.maximum(cos_theta[valid], 0.0) ** 3.2) * frontal_boost * np.clip(1.15 - oval_d[valid], 0.3, 1.0)
+            # High-exponent view weighting + hull boundary taper + sharp frontal focus
+            frontal_boost = 2.2 if abs(info.yaw_deg) < 15.0 else 1.0
+            w = (np.maximum(cos_theta[valid], 0.0) ** 4.8) * frontal_boost * hull_w[valid]
             accum_rgb[valid] += sampled_rgb * w[:, None]
             accum_w[valid] += w
 
-        # Build UV image and fill unprojected regions (back of head / hair / ears) smoothly
+        # Build UV image and seamlessly extrapolate skin/hair across unprojected regions (no black/dark halo)
         tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
         hit = accum_w > 1e-6
         tex[ys[hit], xs[hit]] = np.clip(accum_rgb[hit] / accum_w[hit, None], 0, 255).astype(np.uint8)
 
-        # Compute representative median skin color from central face for seamless back-of-head fill
+        # Compute representative median skin color from central face for seamless neck/side-head fill
         center_mask = hit & (xs > int(tex_size * 0.35)) & (xs < int(tex_size * 0.65)) & (ys > int(tex_size * 0.30)) & (ys < int(tex_size * 0.70))
         if np.any(center_mask):
             skin_median = np.median(tex[ys[center_mask], xs[center_mask]], axis=0).astype(np.uint8)
         else:
             skin_median = np.array([210, 168, 142], dtype=np.uint8)
 
-        # Inpaint missing pixels inside/around face boundary, then smooth gradient for back of head
         tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
         tex_mask[ys[hit], xs[hit]] = 255
-        # Fill tiny UV seam gaps first
-        inpaint_needed = cv2.dilate(tex_mask, np.ones((25, 25), np.uint8)) - tex_mask
-        if np.any(inpaint_needed > 0):
-            tex = cv2.inpaint(tex, inpaint_needed, 7, cv2.INPAINT_TELEA)
-            tex_mask = cv2.dilate(tex_mask, np.ones((25, 25), np.uint8))
+        # Close tiny internal triangle/raster seams first
+        closed_mask = cv2.morphologyEx(tex_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        pinholes = closed_mask - tex_mask
+        if np.any(pinholes > 0):
+            tex = cv2.inpaint(tex, pinholes, 5, cv2.INPAINT_TELEA)
+            tex_mask = closed_mask
 
-        # Back of head / top hair region gets darker natural hair/shadow tone derived from forehead/edges
-        edge_tone = np.clip(skin_median.astype(np.float32) * 0.38, 28, 95).astype(np.uint8)
-        bg = np.full_like(tex, edge_tone)
-        # Soft feather blend between observed face texture and back-of-head fill
-        alpha = cv2.GaussianBlur(tex_mask.astype(np.float32) / 255.0, (61, 61), 0)[..., None]
-        final_rgb = np.clip(tex.astype(np.float32) * alpha + bg.astype(np.float32) * (1.0 - alpha), 0, 255).astype(np.uint8)
+        # Trim 4px noisy fringe edge before smooth Voronoi-to-skin extrapolation
+        clean_mask = cv2.erode(tex_mask, np.ones((9, 9), np.uint8))
+        if not np.any(clean_mask > 0):
+            clean_mask = tex_mask
+
+        # Nearest-pixel Voronoi extrapolation -> heavy 2D isotropic blur (eliminates horizontal scanline streaks)
+        dist_out, (nearest_y, nearest_x) = distance_transform_edt(
+            clean_mask == 0, return_distances=True, return_indices=True
+        )
+        extrap_rgb = tex[nearest_y, nearest_x]
+        extrap_smooth = cv2.GaussianBlur(extrap_rgb, (101, 101), 0).astype(np.float32)
+
+        # Keep skin_median across cheek/ear/neck band, blending hair_tone ONLY on upper scalp (y < 0.24)
+        y_norm = np.linspace(0.0, 1.0, tex_size, dtype=np.float32)[:, None, None]
+        hair_factor = np.clip((0.24 - y_norm) / 0.12, 0.0, 1.0)
+        skin_bg = np.clip(skin_median.astype(np.float32) * 0.90, 85, 232)
+        hair_tone = np.clip(skin_median.astype(np.float32) * 0.34, 28, 72)
+        bg = (hair_tone[None, None, :] * hair_factor + skin_bg[None, None, :] * (1.0 - hair_factor)).astype(np.float32)
+
+        # Short seamless bridge (~26px) directly into clean head/neck/scalp gradient
+        extrap_weight = np.exp(-((dist_out.astype(np.float32) / 26.0) ** 1.3))[..., None]
+        outer_fill = extrap_smooth * extrap_weight + bg * (1.0 - extrap_weight)
+
+        # Keep sharp observed facial texture well inside clean_mask, feather over ~14 UV pixels at border
+        dist_in = cv2.distanceTransform(clean_mask, cv2.DIST_L2, 5).astype(np.float32)
+        alpha = np.clip(dist_in / 14.0, 0.0, 1.0)[..., None]
+        final_rgb = np.clip(tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha), 0, 255).astype(np.uint8)
         return Image.fromarray(final_rgb, mode="RGB")
 
     def reconstruct(
@@ -592,7 +646,9 @@ class KatanReconstructor:
 
         video_frames_used = 0
         if video_path is not None and video_path.exists():
-            vframes = self.qc.extract_best_video_frames(video_path, max_frames=3)
+            # Keep total VGGT batch <= 7 frames so 8 GB VRAM stays comfortably safe (~5.5 GB peak)
+            max_v = max(1, min(2, 7 - len(orig_bgr_list)))
+            vframes = self.qc.extract_best_video_frames(video_path, max_frames=max_v)
             for vf, _ in vframes:
                 orig_bgr_list.append(vf)
                 video_frames_used += 1

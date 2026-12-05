@@ -157,36 +157,42 @@ export function buildMeasurementOverlay(
       color: '#f59e0b',
     });
 
-    badges.push(
+    const profileBadges: ProjectedLabelBadge[] = [
       {
         id: 'b-nf',
         text: `Alın–Burun: ${metrics.nasofrontalAngleDeg}°`,
         x: pSellion.x + (dir.x < 0 ? 14 : -140),
-        y: pSellion.y - 10,
+        y: pSellion.y - 22,
         color: '#0ea5e9',
       },
       {
         id: 'b-len',
         text: `Uzunluk: ${metrics.noseLengthMm} mm`,
         x: (pSellion.x + pPronasale.x) * 0.5 + (dir.x < 0 ? 16 : -130),
-        y: (pSellion.y + pPronasale.y) * 0.5,
+        y: (pSellion.y + pPronasale.y) * 0.5 - 8,
         color: '#0ea5e9',
       },
       {
         id: 'b-proj',
         text: `Çıkıklık: ${metrics.tipProjectionMm} mm`,
-        x: pPronasale.x + (dir.x < 0 ? 14 : -125),
-        y: pPronasale.y + 18,
+        x: pPronasale.x + (dir.x < 0 ? 18 : -135),
+        y: pPronasale.y + 8,
         color: '#10b981',
       },
       {
         id: 'b-nl',
         text: `Burun–Dudak: ${metrics.nasolabialAngleDeg}°`,
-        x: pSubnasale.x + (dir.x < 0 ? 14 : -145),
-        y: pUpperLip.y + 8,
+        x: pSubnasale.x + (dir.x < 0 ? 18 : -150),
+        y: pUpperLip.y + 26,
         color: '#f59e0b',
       },
-    );
+    ];
+    for (let i = 1; i < profileBadges.length; i++) {
+      if (profileBadges[i].y < profileBadges[i - 1].y + 26) {
+        profileBadges[i].y = profileBadges[i - 1].y + 26;
+      }
+    }
+    badges.push(...profileBadges);
   } else if (isBottom) {
     // Basal view: alar base width & columella bridge
     lines.push({

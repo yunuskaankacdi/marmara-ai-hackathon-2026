@@ -179,6 +179,7 @@ def export_head_glb(
         "materials": [
             {
                 "name": "SkinMaterial",
+                "doubleSided": True,
                 "pbrMetallicRoughness": {
                     "baseColorTexture": {"index": 0},
                     "metallicFactor": 0.0,
