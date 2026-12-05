@@ -7,3 +7,12 @@ assets/
 outputs/
 uploads/
 data/
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.mov
+*.pkl
+*.pth
+*.safetensors
+*.task
