@@ -630,10 +630,13 @@ class KatanReconstructor:
 
             iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
             iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
-            not_occluded = z_cam <= (depth_min[iv_sq, iu_sq] + 0.014)
+            occ_w = np.clip((depth_min[iv_sq, iu_sq] + 0.020 - z_cam) / 0.012, 0.0, 1.0)
+            not_occluded = occ_w > 0.02
 
+            is_frontal = abs(info.yaw_deg) < 16.0
+            cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.28
             valid = (
-                (cos_theta > 0.28)
+                (cos_theta > cos_min)
                 & (z_cam > 0.05)
                 & (u_hd >= 1.0) & (u_hd < ow - 2.0)
                 & (v_hd >= 1.0) & (v_hd < oh - 2.0)
@@ -678,9 +681,10 @@ class KatanReconstructor:
                     sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
 
             # Smooth high-exponent view weighting + strict single-shot frontal lock on eyes/lips
-            frontal_boost = 3.0 if is_primary_ref else (1.5 if abs(info.yaw_deg) < 16.0 else 1.0)
+            frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
             video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
-            w = (np.maximum(cos_theta[valid], 0.0) ** 4.8) * frontal_boost * video_factor * hull_w[valid] * collar_w[valid]
+            eff_cos = np.maximum(cos_theta[valid], 0.35 * el_smooth[valid]) if is_frontal else np.maximum(cos_theta[valid], 0.0)
+            w = (eff_cos ** 4.8) * frontal_boost * video_factor * hull_w[valid] * collar_w[valid] * occ_w[valid]
             if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
                 w *= 1.0 - 0.99 * el_smooth[valid] * ref_valid_mask[valid].astype(np.float64)
             accum_rgb[valid] += sampled_rgb * w[:, None]
