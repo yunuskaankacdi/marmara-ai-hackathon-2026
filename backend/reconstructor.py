@@ -465,8 +465,22 @@ class KatanReconstructor:
         accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
         accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
-        for idx_cam, (bgr, meta, info) in enumerate(zip(orig_bgr_list, sq_metas, sq_analyses)):
-            # Require verified face landmarks so background/ear-behind pixels never bleed onto the texture
+        # Process most-frontal verified view first so it serves as exposure/color reference
+        cam_order = sorted(
+            range(len(orig_bgr_list)),
+            key=lambda i: (
+                0 if (sq_analyses[i].ok and sq_analyses[i].landmarks_2d is not None) else 1,
+                abs(sq_analyses[i].yaw_deg) if sq_analyses[i].ok else 999.0,
+            ),
+        )
+        ref_rgb_full: Optional[np.ndarray] = None
+        ref_valid_mask: Optional[np.ndarray] = None
+
+        for idx_cam in cam_order:
+            bgr = orig_bgr_list[idx_cam]
+            meta = sq_metas[idx_cam]
+            info = sq_analyses[idx_cam]
+            # Require verified MediaPipe landmarks so unaligned ±90° frames never tear jawline/eyes
             if not info.ok or info.landmarks_2d is None:
                 continue
 
@@ -504,13 +518,11 @@ class KatanReconstructor:
             fw = max(20, int(lms_hd[:, 0].max() - lms_hd[:, 0].min()))
             fh = max(20, int(lms_hd[:, 1].max() - lms_hd[:, 1].min()))
             hull = cv2.convexHull(lms_hd)
-            # Work at 1/4 resolution: expand only slightly upward for forehead hairline, keep temples/jawline tight
             ds = 4
             dw, dh = max(16, (ow + ds - 1) // ds), max(16, (oh + ds - 1) // ds)
             face_poly_ds = np.zeros((dh, dw), dtype=np.uint8)
             hull_ds = np.round(hull / ds).astype(np.int32)
             cv2.fillConvexPoly(face_poly_ds, hull_ds, 255)
-            # Slight upward forehead extension only (shift a copy up by ~5% face height), no lateral dilation into wall
             up_shift = max(2, int((fh * 0.05) / ds))
             hull_up = hull_ds.copy()
             hull_up[:, :, 1] = np.maximum(0, hull_up[:, :, 1] - up_shift)
@@ -567,8 +579,23 @@ class KatanReconstructor:
             sampled_bgr = sampled_grid[ys[valid], xs[valid]]
             sampled_rgb = sampled_bgr[:, ::-1].astype(np.float64)
 
-            # High-exponent view weighting + hull boundary taper + sharp frontal focus
-            frontal_boost = 2.2 if abs(info.yaw_deg) < 15.0 else 1.0
+            # Per-view exposure & white-balance gain matching against primary frontal reference
+            if ref_rgb_full is None:
+                ref_rgb_full = np.zeros((len(pts_uv), 3), dtype=np.float64)
+                ref_rgb_full[valid] = sampled_rgb
+                ref_valid_mask = valid.copy()
+            elif ref_valid_mask is not None:
+                overlap = valid & ref_valid_mask & (pts_uv[:, 2] > 0.015)
+                if int(np.sum(overlap)) >= 200:
+                    cam_full = np.zeros((len(pts_uv), 3), dtype=np.float64)
+                    cam_full[valid] = sampled_rgb
+                    ref_med = np.median(ref_rgb_full[overlap], axis=0)
+                    cam_med = np.median(cam_full[overlap], axis=0)
+                    gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.78, 1.28)
+                    sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
+
+            # Smooth high-exponent view weighting + frontal focus (no hard rectangular box cutoffs)
+            frontal_boost = 2.6 if abs(info.yaw_deg) < 15.0 else 1.0
             w = (np.maximum(cos_theta[valid], 0.0) ** 4.8) * frontal_boost * hull_w[valid]
             accum_rgb[valid] += sampled_rgb * w[:, None]
             accum_w[valid] += w
