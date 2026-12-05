@@ -285,7 +285,10 @@ class KatanReconstructor:
         shapedirs_t = torch.tensor(self.flame["shape_dirs"][:, :, :80], dtype=torch.float32, device=dev)
         lm_obs_t = torch.tensor(lm_aligned, dtype=torch.float32, device=dev)
         lm_idx_t = torch.tensor(dst_idx, dtype=torch.long, device=dev)
-        lm_w_t = torch.tensor(w_lm, dtype=torch.float32, device=dev).unsqueeze(-1)
+        # Boost landmark weight on nasal bridge/tip so personalized nose projection isn't flattened
+        is_nose_lm = v_tpl[dst_idx, 2] > 0.042
+        w_lm_boosted = np.where(is_nose_lm, w_lm * 2.4, w_lm)
+        lm_w_t = torch.tensor(w_lm_boosted, dtype=torch.float32, device=dev).unsqueeze(-1)
         dense_t = torch.tensor(dense_aligned, dtype=torch.float32, device=dev)
 
         face_mask_t = torch.tensor(self.face_mask, dtype=torch.bool, device=dev)
@@ -332,7 +335,7 @@ class KatanReconstructor:
         # Allow higher flexibility on nose & face, zero on back/neck
         freedom = torch.zeros((len(v_tpl), 1), dtype=torch.float32, device=dev)
         freedom[face_mask_t] = 1.0
-        freedom[nose_mask_t] = 1.4
+        freedom[nose_mask_t] = 1.8
 
         # Base edge vectors for Laplacian smoothness preservation
         base_edge_diff = verts_stage1[edge_u_t] - verts_stage1[edge_v_t]
@@ -361,7 +364,7 @@ class KatanReconstructor:
             loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
             loss_mag = torch.mean((offset * freedom) ** 2)
 
-            loss = 6.0 * loss_lm + 20.0 * loss_fit + 85.0 * loss_smooth + 1.5 * loss_mag
+            loss = 7.0 * loss_lm + 22.0 * loss_fit + 45.0 * loss_smooth + 0.55 * loss_mag
             loss.backward()
             opt2.step()
 
@@ -387,7 +390,7 @@ class KatanReconstructor:
         s_align: float,
         r_align: np.ndarray,
         t_align: np.ndarray,
-        tex_size: int = 1024,
+        tex_size: int = 1536,
     ) -> Image.Image:
         """Rasterize UV triangles and blend HD input photos by surface visibility angle."""
         # Compute per-vertex normals in aligned FLAME space
@@ -465,6 +468,31 @@ class KatanReconstructor:
         accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
         accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
+        # Smooth C^inf Gaussian priority for eyes & lips (0° dominates without any hard seam)
+        d_eye_l = np.linalg.norm(
+            (pts_uv - np.array([0.033, 0.022, 0.042])) / np.array([0.024, 0.015, 0.035]),
+            axis=1,
+        )
+        d_eye_r = np.linalg.norm(
+            (pts_uv - np.array([-0.033, 0.022, 0.042])) / np.array([0.024, 0.015, 0.035]),
+            axis=1,
+        )
+        d_mouth = np.linalg.norm(
+            (pts_uv - np.array([0.0, -0.036, 0.048])) / np.array([0.034, 0.018, 0.035]),
+            axis=1,
+        )
+        el_smooth = np.maximum.reduce([
+            np.exp(-1.5 * (d_eye_l ** 2)),
+            np.exp(-1.5 * (d_eye_r ** 2)),
+            np.exp(-1.5 * (d_mouth ** 2)),
+        ])
+
+        # Smooth continuous collar/jawline taper so texture fades softly instead of cutting a step
+        collar_w = (
+            np.clip((pts_uv[:, 1] + 0.095) / 0.028, 0.0, 1.0)
+            * np.clip((pts_uv[:, 2] + 0.030) / 0.028, 0.0, 1.0)
+        )
+
         # Process most-frontal verified view first so it serves as exposure/color reference
         cam_order = sorted(
             range(len(orig_bgr_list)),
@@ -528,16 +556,16 @@ class KatanReconstructor:
             hull_up[:, :, 1] = np.maximum(0, hull_up[:, :, 1] - up_shift)
             cv2.fillConvexPoly(face_poly_ds, hull_up, 255)
             dist_in_ds = cv2.distanceTransform(face_poly_ds, cv2.DIST_L2, 5)
-            feather_px = max(8.0, min(fw, fh) * 0.08 / ds)
+            feather_px = max(12.0, min(fw, fh) * 0.12 / ds)
             hull_weight_ds = np.clip(dist_in_ds / feather_px, 0.0, 1.0)
 
             iu_ds = np.clip(np.round(u_hd / ds).astype(np.int32), 0, dw - 1)
             iv_ds = np.clip(np.round(v_hd / ds).astype(np.int32), 0, dh - 1)
             hull_w = hull_weight_ds[iv_ds, iu_ds]
-            inside_face_hull = hull_w > 0.02
+            inside_face_hull = hull_w > 0.04
 
             # Restrict texture projection to front/side head & upper-neck (never project shirt/collar or behind-head background)
-            above_collar = (pts_uv[:, 1] > -0.085) & (pts_uv[:, 2] > -0.025)
+            above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.030)
 
             # Tight Z-buffer occlusion test via rendered mesh vertices
             vc = (verts_vggt_world @ R_cam.T) + t_cam[None, :]
@@ -594,9 +622,12 @@ class KatanReconstructor:
                     gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.78, 1.28)
                     sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
 
-            # Smooth high-exponent view weighting + frontal focus (no hard rectangular box cutoffs)
-            frontal_boost = 2.6 if abs(info.yaw_deg) < 15.0 else 1.0
-            w = (np.maximum(cos_theta[valid], 0.0) ** 4.8) * frontal_boost * hull_w[valid]
+            # Smooth high-exponent view weighting + C^inf eye/lip frontal lock + continuous collar taper
+            is_frontal = abs(info.yaw_deg) < 16.0
+            frontal_boost = 3.0 if is_frontal else 1.0
+            w = (np.maximum(cos_theta[valid], 0.0) ** 4.8) * frontal_boost * hull_w[valid] * collar_w[valid]
+            if (not is_frontal) and (ref_valid_mask is not None):
+                w *= 1.0 - 0.96 * el_smooth[valid] * ref_valid_mask[valid].astype(np.float64)
             accum_rgb[valid] += sampled_rgb * w[:, None]
             accum_w[valid] += w
 
@@ -621,8 +652,8 @@ class KatanReconstructor:
             tex = cv2.inpaint(tex, pinholes, 5, cv2.INPAINT_TELEA)
             tex_mask = closed_mask
 
-        # Trim 4px noisy fringe edge before smooth Voronoi-to-skin extrapolation
-        clean_mask = cv2.erode(tex_mask, np.ones((9, 9), np.uint8))
+        # Trim noisy fringe edge before smooth Voronoi-to-skin extrapolation
+        clean_mask = cv2.erode(tex_mask, np.ones((13, 13), np.uint8))
         if not np.any(clean_mask > 0):
             clean_mask = tex_mask
 
@@ -631,7 +662,7 @@ class KatanReconstructor:
             clean_mask == 0, return_distances=True, return_indices=True
         )
         extrap_rgb = tex[nearest_y, nearest_x]
-        extrap_smooth = cv2.GaussianBlur(extrap_rgb, (101, 101), 0).astype(np.float32)
+        extrap_smooth = cv2.GaussianBlur(extrap_rgb, (121, 121), 0).astype(np.float32)
 
         # Keep skin_median across cheek/ear/neck band, blending hair_tone ONLY on upper scalp (y < 0.24)
         y_norm = np.linspace(0.0, 1.0, tex_size, dtype=np.float32)[:, None, None]
@@ -640,13 +671,13 @@ class KatanReconstructor:
         hair_tone = np.clip(skin_median.astype(np.float32) * 0.34, 28, 72)
         bg = (hair_tone[None, None, :] * hair_factor + skin_bg[None, None, :] * (1.0 - hair_factor)).astype(np.float32)
 
-        # Short seamless bridge (~26px) directly into clean head/neck/scalp gradient
-        extrap_weight = np.exp(-((dist_out.astype(np.float32) / 26.0) ** 1.3))[..., None]
+        # Smooth bridge (~34px) directly into clean head/neck/scalp gradient
+        extrap_weight = np.exp(-((dist_out.astype(np.float32) / 34.0) ** 1.3))[..., None]
         outer_fill = extrap_smooth * extrap_weight + bg * (1.0 - extrap_weight)
 
-        # Keep sharp observed facial texture well inside clean_mask, feather over ~14 UV pixels at border
+        # Wide UV border feather (~28px) so cheek/temple/jawline transition is completely seamless
         dist_in = cv2.distanceTransform(clean_mask, cv2.DIST_L2, 5).astype(np.float32)
-        alpha = np.clip(dist_in / 14.0, 0.0, 1.0)[..., None]
+        alpha = np.clip(dist_in / 28.0, 0.0, 1.0)[..., None]
         final_rgb = np.clip(tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha), 0, 255).astype(np.uint8)
         return Image.fromarray(final_rgb, mode="RGB")
 
