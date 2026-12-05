@@ -107,7 +107,7 @@ export interface BackendMorphTarget {
 
 export interface ReconstructionResult {
   job_id: string;
-  source: 'backend' | 'demo' | 'local_glb';
+  source: 'backend' | 'demo' | 'local_glb' | 'flame_json';
   model_url: string;
   unit_scale_mm: number;
   head_center: Vec3Tuple;

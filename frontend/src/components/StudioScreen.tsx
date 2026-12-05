@@ -273,7 +273,9 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
                 ? 'Demo Kafa'
                 : reconstruction.source === 'local_glb'
                   ? 'Yerel GLB'
-                  : 'Canlı Pipeline'}
+                  : reconstruction.source === 'flame_json'
+                    ? 'FLAME 5023 (İndeksli)'
+                    : 'Canlı Pipeline'}
             </span>
           </div>
 

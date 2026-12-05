@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StudioScreen } from './components/StudioScreen';
 import { UploadScreen } from './components/UploadScreen';
 import { createDemoHeadBundle } from './three/createDemoHead';
+import { loadBuiltinIndexedFlameResult } from './three/mehmetFlameLoader';
 import type { ReconstructionResult } from './types/rhinoplasty';
 
 export const App: React.FC = () => {
@@ -11,6 +12,12 @@ export const App: React.FC = () => {
     }
     return null;
   });
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('flame') === '1') {
+      void loadBuiltinIndexedFlameResult().then((res) => setReconstruction(res));
+    }
+  }, []);
 
   const handleLaunchDemo = () => {
     const { result } = createDemoHeadBundle();

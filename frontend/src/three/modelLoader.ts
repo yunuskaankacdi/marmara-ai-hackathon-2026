@@ -1,7 +1,18 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import type { Landmarks3D, ReconstructionResult } from '../types/rhinoplasty';
+import type {
+  BackendMorphTarget,
+  Landmarks3D,
+  NoseToolId,
+  ReconstructionResult,
+} from '../types/rhinoplasty';
 import { createDemoHeadBundle } from './createDemoHead';
+import {
+  buildIndexedFlameGroup,
+  extractFlameLandmarksFromVertices,
+  fetchMehmetFlameMorphTargets,
+  type IndexedFlameMeshJson,
+} from './mehmetFlameLoader';
 import { estimateLandmarksFromMesh } from './noseDeformer';
 
 export interface LoadedHeadPair {
@@ -13,6 +24,7 @@ export interface LoadedHeadPair {
   boundingSize: THREE.Vector3;
   unitScaleMm: number;
   landmarks: Landmarks3D;
+  morphTargets?: Partial<Record<NoseToolId, BackendMorphTarget>>;
 }
 
 function findPrimaryMesh(root: THREE.Object3D): THREE.Mesh | null {
@@ -111,6 +123,42 @@ export async function loadHeadPairFromResult(
     };
   }
 
+  if (result.source === 'flame_json') {
+    const res = await fetch(result.model_url);
+    if (!res.ok) {
+      throw new Error('FLAME 5023 JSON modeli yüklenemedi.');
+    }
+    const meshJson = (await res.json()) as IndexedFlameMeshJson;
+    const root = buildIndexedFlameGroup(meshJson);
+
+    const beforeGroup = cloneMeshDeep(root);
+    const afterGroup = cloneMeshDeep(root);
+    const beforeMesh = findPrimaryMesh(beforeGroup)!;
+    const afterMesh = findPrimaryMesh(afterGroup)!;
+
+    const box = new THREE.Box3().setFromObject(beforeGroup);
+    const boundingCenter = new THREE.Vector3();
+    const boundingSize = new THREE.Vector3();
+    box.getCenter(boundingCenter);
+    box.getSize(boundingSize);
+
+    const morphTargets =
+      result.morph_targets ??
+      (meshJson.vertices.length === 5023 ? (await fetchMehmetFlameMorphTargets()) ?? undefined : undefined);
+
+    return {
+      beforeGroup,
+      afterGroup,
+      beforeMesh,
+      afterMesh,
+      boundingCenter,
+      boundingSize,
+      unitScaleMm: result.unit_scale_mm || 1000,
+      landmarks: result.landmarks_3d ?? extractFlameLandmarksFromVertices(meshJson.vertices),
+      morphTargets,
+    };
+  }
+
   const loader = new GLTFLoader();
   const gltf = await loader.loadAsync(result.model_url);
   const root = gltf.scene;
@@ -145,6 +193,13 @@ export async function loadHeadPairFromResult(
   const landmarks =
     result.landmarks_3d ?? estimateLandmarksFromMesh(afterMesh, detectedScaleMm);
 
+  const vertexCount = afterMesh.geometry.getAttribute('position')?.count ?? 0;
+  const morphTargets =
+    result.morph_targets ??
+    (vertexCount === 5023 && Math.abs(detectedScaleMm - 1000) < 1
+      ? (await fetchMehmetFlameMorphTargets()) ?? undefined
+      : undefined);
+
   return {
     beforeGroup,
     afterGroup,
@@ -154,6 +209,7 @@ export async function loadHeadPairFromResult(
     boundingSize: rawSize,
     unitScaleMm: detectedScaleMm,
     landmarks,
+    morphTargets,
   };
 }
 

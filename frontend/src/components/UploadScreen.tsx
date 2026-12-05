@@ -20,6 +20,10 @@ import {
   validateMediaOnBackend,
 } from '../services/api';
 import { createLocalGlbReconstructionResult } from '../three/modelLoader';
+import {
+  createLocalIndexedFlameResult,
+  loadBuiltinIndexedFlameResult,
+} from '../three/mehmetFlameLoader';
 import type {
   MediaSlotConfig,
   MediaSlotId,
@@ -274,14 +278,28 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
     if (!file) return;
     setErrorBanner(null);
     try {
-      const res = await createLocalGlbReconstructionResult(file);
+      const res = file.name.toLowerCase().endsWith('.json')
+        ? await createLocalIndexedFlameResult(file)
+        : await createLocalGlbReconstructionResult(file);
       onModelReady(res);
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Seçilen GLB dosyası açılamadı.',
+        err instanceof Error ? err.message : 'Seçilen 3D model dosyası açılamadı.',
       );
     } finally {
       e.target.value = '';
+    }
+  };
+
+  const handleLoadBuiltinFlame = async () => {
+    setErrorBanner(null);
+    try {
+      const res = await loadBuiltinIndexedFlameResult();
+      onModelReady(res);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'FLAME 5023 şablonu yüklenemedi.',
+      );
     }
   };
 
@@ -421,7 +439,7 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
           <input
             ref={glbInputRef}
             type="file"
-            accept=".glb,.gltf"
+            accept=".glb,.gltf,.json"
             className="sr-only"
             onChange={(e) => void handleLoadLocalGlb(e)}
           />
@@ -431,7 +449,16 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
             onClick={() => glbInputRef.current?.click()}
           >
             <Upload size={15} />
-            <span>Hazır GLB Aç</span>
+            <span>Hazır GLB / JSON Aç</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-outline"
+            onClick={() => void handleLoadBuiltinFlame()}
+          >
+            <Sparkles size={15} />
+            <span>FLAME 5023 Aç</span>
           </button>
 
           <button type="button" className="btn btn-secondary" onClick={onLaunchDemo}>

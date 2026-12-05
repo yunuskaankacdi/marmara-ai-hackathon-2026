@@ -442,7 +442,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
           loaded.afterMesh,
           loaded.unitScaleMm,
           loaded.landmarks,
-          reconstruction.morph_targets,
+          loaded.morphTargets ?? reconstruction.morph_targets,
         );
         eng.deformer = deformer;
 
