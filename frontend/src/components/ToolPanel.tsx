@@ -19,6 +19,7 @@ import {
 import type {
   AnatomicalMetricSnapshot,
   ClinicalPreset,
+  DeformerMode,
   NoseToolDefinition,
   NoseToolId,
   NoseToolValues,
@@ -28,11 +29,14 @@ interface ToolPanelProps {
   values: NoseToolValues;
   selectedToolId: NoseToolId | null;
   autoCamera: boolean;
+  hasMorphTargets: boolean;
+  deformerMode: DeformerMode;
   canUndo: boolean;
   canRedo: boolean;
   beforeMetrics: AnatomicalMetricSnapshot | null;
   afterMetrics: AnatomicalMetricSnapshot | null;
   onToggleAutoCamera: () => void;
+  onChangeDeformerMode: (mode: DeformerMode) => void;
   onSelectTool: (tool: NoseToolDefinition) => void;
   onPreviewValue: (tool: NoseToolDefinition, value: number) => void;
   onCommitValue: (tool: NoseToolDefinition, value: number) => void;
@@ -47,11 +51,14 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
   values,
   selectedToolId,
   autoCamera,
+  hasMorphTargets,
+  deformerMode,
   canUndo,
   canRedo,
   beforeMetrics,
   afterMetrics,
   onToggleAutoCamera,
+  onChangeDeformerMode,
   onSelectTool,
   onPreviewValue,
   onCommitValue,
@@ -198,6 +205,30 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
           <Camera size={14} />
           <span>Araç seçilince kamerayı referans açıya döndür</span>
         </label>
+
+        {hasMorphTargets && (
+          <div className="deformer-ab-row" role="group" aria-label="Deformasyon Motoru A/B Karşılaştırması">
+            <span className="deformer-ab-label">Deformasyon Motoru (A/B Kıyas)</span>
+            <div className="deformer-ab-pills">
+              <button
+                type="button"
+                className={`deformer-ab-btn ${deformerMode === 'hybrid' ? 'active' : ''}`}
+                onClick={() => onChangeDeformerMode('hybrid')}
+                title="Mehmet'in FLAME 5023 vektör deltaları + çevre doku koruması"
+              >
+                FLAME Vektörleri
+              </button>
+              <button
+                type="button"
+                className={`deformer-ab-btn ${deformerMode === 'procedural' ? 'active' : ''}`}
+                onClick={() => onChangeDeformerMode('procedural')}
+                title="Klinik prosedürel RBF deformasyonu + çevre doku koruması"
+              >
+                Prosedürel RBF
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="panel-scroll-body">

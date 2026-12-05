@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type {
   BackendMorphTarget,
+  DeformerMode,
   Landmarks3D,
   NoseToolId,
   NoseToolValues,
@@ -134,8 +135,10 @@ export class NoseDeformer {
     py: number,
     pz: number,
     values: NoseToolValues,
+    deformerMode: DeformerMode = 'hybrid',
   ): [number, number, number] {
     const mmToUnit = 1 / this.unitScaleMm;
+    const mt = deformerMode === 'hybrid' ? this.morphTargets : undefined;
     const xMm = px * this.unitScaleMm;
     const yMm = py * this.unitScaleMm;
     const zMm = pz * this.unitScaleMm;
@@ -186,7 +189,7 @@ export class NoseDeformer {
     let dzMm = 0;
 
     // 1. Dorsal Hump (Burun sırtı kemeri)
-    if (Math.abs(values.dorsal_hump) > 1e-4 && !this.morphTargets?.dorsal_hump) {
+    if (Math.abs(values.dorsal_hump) > 1e-4 && !mt?.dorsal_hump) {
       const distX = Math.abs(xMm - rhiX);
       const distY = Math.abs(yMm - rhiY);
       const distZ = Math.abs(zMm - rhiZ);
@@ -200,7 +203,7 @@ export class NoseDeformer {
     }
 
     // 2. Tip Projection (Burun ucu çıkıklığı)
-    if (Math.abs(values.tip_projection) > 1e-4 && !this.morphTargets?.tip_projection) {
+    if (Math.abs(values.tip_projection) > 1e-4 && !mt?.tip_projection) {
       const d = Math.hypot(xMm - tipX, yMm - tipY, zMm - tipZ);
       const w = wendlandOrGaussian(d, 10.5, 23);
       dzMm += values.tip_projection * 0.98 * w;
@@ -208,7 +211,7 @@ export class NoseDeformer {
     }
 
     // 3. Tip Rotation (Burun ucu kalkıklığı - exact angle around nasal spine pivot)
-    if (Math.abs(values.tip_rotation) > 1e-4 && !this.morphTargets?.tip_rotation) {
+    if (Math.abs(values.tip_rotation) > 1e-4 && !mt?.tip_rotation) {
       const d = Math.hypot(xMm - tipX, yMm - (tipY - 2), zMm - (tipZ - 5));
       const w = wendlandOrGaussian(d, 12.5, 25);
       if (w > 1e-4) {
@@ -225,7 +228,7 @@ export class NoseDeformer {
     }
 
     // 4. Tip Width (Burun ucu genişliği - symmetric around tip midline)
-    if (Math.abs(values.tip_width) > 1e-4 && !this.morphTargets?.tip_width) {
+    if (Math.abs(values.tip_width) > 1e-4 && !mt?.tip_width) {
       const relX = xMm - tipX;
       const dYZ = Math.hypot(yMm - tipY, zMm - (tipZ - 4));
       const wYZ = wendlandOrGaussian(dYZ, 8.2, 18);
@@ -235,7 +238,7 @@ export class NoseDeformer {
     }
 
     // 5. Alar Base Width (Kanat tabanı genişliği - symmetric lateral shift)
-    if (Math.abs(values.alar_base_width) > 1e-4 && !this.morphTargets?.alar_base_width) {
+    if (Math.abs(values.alar_base_width) > 1e-4 && !mt?.alar_base_width) {
       const dL = Math.hypot(xMm - alarLX, yMm - alarLY, zMm - alarLZ);
       const dR = Math.hypot(xMm - alarRX, yMm - alarRY, zMm - alarRZ);
       const wL = wendlandOrGaussian(dL, 8.0, 17);
@@ -244,7 +247,7 @@ export class NoseDeformer {
     }
 
     // 6. Dorsum Width (Burun sırtı genişliği - symmetric lateral sidewall narrowing/widening)
-    if (Math.abs(values.dorsum_width) > 1e-4 && !this.morphTargets?.dorsum_width) {
+    if (Math.abs(values.dorsum_width) > 1e-4 && !mt?.dorsum_width) {
       const midBridgeY = (selY + tipY) * 0.52;
       const relX = xMm - rhiX;
       const dY = Math.abs(yMm - midBridgeY);
@@ -257,14 +260,14 @@ export class NoseDeformer {
     }
 
     // 7. Radix Height (Burun kökü)
-    if (Math.abs(values.radix_height) > 1e-4 && !this.morphTargets?.radix_height) {
+    if (Math.abs(values.radix_height) > 1e-4 && !mt?.radix_height) {
       const d = Math.hypot(xMm - selX, yMm - selY, zMm - selZ);
       const w = wendlandOrGaussian(d, 8.5, 19);
       dzMm += values.radix_height * w;
     }
 
     // 8. Nose Length (Burun uzunluğu)
-    if (Math.abs(values.nose_length) > 1e-4 && !this.morphTargets?.nose_length) {
+    if (Math.abs(values.nose_length) > 1e-4 && !mt?.nose_length) {
       const d = Math.hypot(xMm - tipX, yMm - (tipY - 1), zMm - (tipZ - 6));
       const w = wendlandOrGaussian(d, 13.5, 26);
       dxMm += this.dorsalDir.x * values.nose_length * w;
@@ -273,7 +276,7 @@ export class NoseDeformer {
     }
 
     // 9. Columella Show (Delikler arası köprü)
-    if (Math.abs(values.columella_show) > 1e-4 && !this.morphTargets?.columella_show) {
+    if (Math.abs(values.columella_show) > 1e-4 && !mt?.columella_show) {
       const colX = this.columellaPoint.x * this.unitScaleMm;
       const colY = this.columellaPoint.y * this.unitScaleMm;
       const colZ = this.columellaPoint.z * this.unitScaleMm;
@@ -285,7 +288,7 @@ export class NoseDeformer {
     }
 
     // 10. Nostril Flare (Kanat açıklığı)
-    if (Math.abs(values.nostril_flare) > 1e-4 && !this.morphTargets?.nostril_flare) {
+    if (Math.abs(values.nostril_flare) > 1e-4 && !mt?.nostril_flare) {
       const dL = Math.hypot(xMm - (alarLX - 2), yMm - (alarLY + 2), zMm - (alarLZ + 2));
       const dR = Math.hypot(xMm - (alarRX + 2), yMm - (alarRY + 2), zMm - (alarRZ + 2));
       const wL = wendlandOrGaussian(dL, 6.5, 14);
@@ -296,7 +299,7 @@ export class NoseDeformer {
     }
 
     // 11. Deviation Correction (Eğrilik düzeltme, 0-100%)
-    if (values.deviation_correction > 1e-4 && !this.morphTargets?.deviation_correction) {
+    if (values.deviation_correction > 1e-4 && !mt?.deviation_correction) {
       const pct = values.deviation_correction / 100;
       const noseCenterY = (selY + tipY) * 0.5;
       const dY = Math.abs(yMm - noseCenterY);
@@ -315,7 +318,7 @@ export class NoseDeformer {
     }
 
     // 12. Supratip Break (Uç üstü çukurluğu)
-    if (Math.abs(values.supratip_break) > 1e-4 && !this.morphTargets?.supratip_break) {
+    if (Math.abs(values.supratip_break) > 1e-4 && !mt?.supratip_break) {
       const supX = this.supratipPoint.x * this.unitScaleMm;
       const supY = this.supratipPoint.y * this.unitScaleMm;
       const supZ = this.supratipPoint.z * this.unitScaleMm;
@@ -364,7 +367,11 @@ export class NoseDeformer {
     return [cx * mmToUnit, cy * mmToUnit, cz * mmToUnit];
   }
 
-  public applyValues(values: NoseToolValues, showHeatmap: boolean): Landmarks3D {
+  public applyValues(
+    values: NoseToolValues,
+    showHeatmap: boolean,
+    deformerMode: DeformerMode = 'hybrid',
+  ): Landmarks3D {
     const geom = this.mesh.geometry;
     const posAttr = geom.getAttribute('position') as THREE.BufferAttribute;
     const posArr = posAttr.array as Float32Array;
@@ -372,9 +379,9 @@ export class NoseDeformer {
     // Reset to base positions
     posArr.set(this.basePositions);
 
-    // Apply any backend-provided morph deltas first
+    // Apply any backend/FLAME morph deltas first when A/B mode is 'hybrid'
     const morphLandmarkDeltas: Partial<Record<keyof Landmarks3D, Vec3Tuple>> = {};
-    if (this.morphTargets) {
+    if (deformerMode === 'hybrid' && this.morphTargets) {
       for (const [toolKey, target] of Object.entries(this.morphTargets)) {
         const val = values[toolKey as NoseToolId];
         if (!target || Math.abs(val) < 1e-4) continue;
@@ -402,7 +409,7 @@ export class NoseDeformer {
       }
     }
 
-    // Apply client-side calibrated RBF anatomical deformation for all remaining/active tools
+    // Apply client-side calibrated RBF anatomical deformation (plus lip/cheek/glabella coupling)
     let maxMm = 0;
     for (let i = 0; i < this.vertexCount; i++) {
       const idx = i * 3;
@@ -410,7 +417,13 @@ export class NoseDeformer {
       const by = this.basePositions[idx + 1];
       const bz = this.basePositions[idx + 2];
 
-      const [dx, dy, dz] = this.computeAnatomicalPointDelta(bx, by, bz, values);
+      const [dx, dy, dz] = this.computeAnatomicalPointDelta(
+        bx,
+        by,
+        bz,
+        values,
+        deformerMode,
+      );
       posArr[idx] += dx;
       posArr[idx + 1] += dy;
       posArr[idx + 2] += dz;
@@ -431,9 +444,15 @@ export class NoseDeformer {
 
     this.updateHeatmapColors(showHeatmap);
 
-    // Compute deformed 3D landmarks for live measurement lines (supports both RBF and backend morphTargets)
+    // Compute deformed 3D landmarks for live measurement lines (supports both RBF and FLAME morphTargets)
     const deformLandmark = (key: keyof Landmarks3D, pt: Vec3Tuple): Vec3Tuple => {
-      const [dx, dy, dz] = this.computeAnatomicalPointDelta(pt[0], pt[1], pt[2], values);
+      const [dx, dy, dz] = this.computeAnatomicalPointDelta(
+        pt[0],
+        pt[1],
+        pt[2],
+        values,
+        deformerMode,
+      );
       const md = morphLandmarkDeltas[key];
       return [
         pt[0] + dx + (md ? md[0] : 0),

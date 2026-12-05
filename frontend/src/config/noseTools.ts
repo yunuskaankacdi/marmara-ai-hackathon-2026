@@ -118,8 +118,8 @@ export const CAMERA_PRESETS: Record<ViewId, CameraPreset> = {
     shortLabel: 'Alt',
     angleTag: 'Alttan',
     azimuthDeg: 0,
-    elevationDeg: -66,
-    distanceMultiplier: 0.92,
+    elevationDeg: -74,
+    distanceMultiplier: 0.9,
   },
 };
 

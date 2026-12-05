@@ -23,7 +23,11 @@ import {
   isSameToolValues,
   ORDERED_VIEW_IDS,
 } from '../config/noseTools';
-import { exportChangesJson, exportGroupAsGlb } from '../three/exportUtils';
+import {
+  exportChangesJson,
+  exportGroupAsGlb,
+  exportGroupAsObjWithTexture,
+} from '../three/exportUtils';
 import {
   downloadCanvasAsPdf,
   downloadCanvasAsPng,
@@ -33,6 +37,7 @@ import type {
   AnatomicalMetricSnapshot,
   ClinicalPreset,
   CompareMode,
+  DeformerMode,
   NoseToolDefinition,
   NoseToolId,
   NoseToolValues,
@@ -59,6 +64,10 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
   const [activeView, setActiveView] = useState<ViewId>('front');
   const [viewTriggerSeq, setViewTriggerSeq] = useState(0);
   const [autoCamera, setAutoCamera] = useState(true);
+  const [deformerMode, setDeformerMode] = useState<DeformerMode>('hybrid');
+  const [hasMorphTargets, setHasMorphTargets] = useState(
+    Boolean(reconstruction.morph_targets && Object.keys(reconstruction.morph_targets).length > 0),
+  );
 
   const [compareMode, setCompareMode] = useState<CompareMode>('single');
   const [showMeasurements, setShowMeasurements] = useState(false);
@@ -206,7 +215,16 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
     [],
   );
 
-  const runExport = async (kind: 'orig_glb' | 'edited_glb' | 'json' | 'pafta_png' | 'pafta_pdf') => {
+  const runExport = async (
+    kind:
+      | 'orig_glb'
+      | 'edited_glb'
+      | 'orig_obj'
+      | 'edited_obj'
+      | 'json'
+      | 'pafta_png'
+      | 'pafta_pdf',
+  ) => {
     const handle = sceneHandleRef.current;
     if (!handle) return;
     setShowExportMenu(false);
@@ -225,6 +243,18 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
           handle.afterGroup,
           `katan_simulasyon_${reconstruction.job_id}.glb`,
           true,
+        );
+      } else if (kind === 'orig_obj') {
+        setExportStatus('Orijinal OBJ + MTL + PNG doku hazırlanıyor...');
+        await exportGroupAsObjWithTexture(
+          handle.beforeGroup,
+          `katan_orijinal_${reconstruction.job_id}`,
+        );
+      } else if (kind === 'edited_obj') {
+        setExportStatus('Simülasyon OBJ + MTL + PNG doku hazırlanıyor...');
+        await exportGroupAsObjWithTexture(
+          handle.afterGroup,
+          `katan_simulasyon_${reconstruction.job_id}`,
         );
       } else if (kind === 'json') {
         if (beforeMetrics && afterMetrics) {
@@ -365,13 +395,21 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
             {showExportMenu && (
               <div className="export-menu">
                 <div className="export-menu-section">3D Model & Parametreler</div>
+                <button type="button" onClick={() => void runExport('edited_glb')}>
+                  <Layers size={15} />
+                  <span>Simülasyon Modeli (Dokulu .GLB)</span>
+                </button>
                 <button type="button" onClick={() => void runExport('orig_glb')}>
                   <Layers size={15} />
                   <span>Orijinal Model (Dokulu .GLB)</span>
                 </button>
-                <button type="button" onClick={() => void runExport('edited_glb')}>
-                  <Layers size={15} />
-                  <span>Simülasyon Modeli (Dokulu .GLB)</span>
+                <button type="button" onClick={() => void runExport('edited_obj')}>
+                  <ImageDown size={15} />
+                  <span>Simülasyon (.OBJ + .PNG Doku)</span>
+                </button>
+                <button type="button" onClick={() => void runExport('orig_obj')}>
+                  <ImageDown size={15} />
+                  <span>Orijinal (.OBJ + .PNG Doku)</span>
                 </button>
                 <button type="button" onClick={() => void runExport('json')}>
                   <FileJson size={15} />
@@ -436,6 +474,7 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
           <ThreeViewport
             reconstruction={reconstruction}
             toolValues={toolValues}
+            deformerMode={deformerMode}
             compareMode={compareMode}
             activeView={activeView}
             viewTriggerSeq={viewTriggerSeq}
@@ -443,6 +482,7 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
             showHeatmap={showHeatmap}
             peekOriginal={peekOriginal}
             onSceneReady={handleSceneReady}
+            onHasMorphTargetsChange={setHasMorphTargets}
             onMetricsUpdate={handleMetricsUpdate}
           />
         </div>
@@ -451,11 +491,14 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
           values={toolValues}
           selectedToolId={selectedToolId}
           autoCamera={autoCamera}
+          hasMorphTargets={hasMorphTargets}
+          deformerMode={deformerMode}
           canUndo={historyIdx > 0}
           canRedo={historyIdx < history.length - 1}
           beforeMetrics={beforeMetrics}
           afterMetrics={afterMetrics}
           onToggleAutoCamera={() => setAutoCamera((v) => !v)}
+          onChangeDeformerMode={setDeformerMode}
           onSelectTool={handleSelectTool}
           onPreviewValue={handlePreviewValue}
           onCommitValue={handleCommitValue}

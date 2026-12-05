@@ -82,8 +82,8 @@ function normalizeMaterialForSkin(root: THREE.Object3D): void {
       const mats = Array.isArray(child.material) ? child.material : [child.material];
       for (const m of mats) {
         if (m instanceof THREE.MeshStandardMaterial) {
-          m.roughness = Math.max(m.roughness ?? 0.72, 0.65);
-          m.metalness = Math.min(m.metalness ?? 0.02, 0.05);
+          m.roughness = Math.max(m.roughness ?? 0.78, 0.72);
+          m.metalness = Math.min(m.metalness ?? 0.01, 0.03);
           if (m.map) {
             m.map.colorSpace = THREE.SRGBColorSpace;
             m.map.anisotropy = 8;
@@ -93,6 +93,18 @@ function normalizeMaterialForSkin(root: THREE.Object3D): void {
       }
     }
   });
+}
+
+function resolveMeshLandmarks(mesh: THREE.Mesh, unitScaleMm: number): Landmarks3D {
+  const posAttr = mesh.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+  if (posAttr && posAttr.count === 5023 && Math.abs(unitScaleMm - 1000) < 1) {
+    const verts: [number, number, number][] = new Array(posAttr.count);
+    for (let i = 0; i < posAttr.count; i++) {
+      verts[i] = [posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i)];
+    }
+    return extractFlameLandmarksFromVertices(verts);
+  }
+  return estimateLandmarksFromMesh(mesh, unitScaleMm);
 }
 
 export async function loadHeadPairFromResult(
@@ -191,7 +203,7 @@ export async function loadHeadPairFromResult(
   rawBox.getCenter(boundingCenter);
 
   const landmarks =
-    result.landmarks_3d ?? estimateLandmarksFromMesh(afterMesh, detectedScaleMm);
+    result.landmarks_3d ?? resolveMeshLandmarks(afterMesh, detectedScaleMm);
 
   const vertexCount = afterMesh.geometry.getAttribute('position')?.count ?? 0;
   const morphTargets =
@@ -234,7 +246,7 @@ export async function createLocalGlbReconstructionResult(
 
   const maxDim = Math.max(size.x, size.y, size.z);
   const unitScaleMm = maxDim > 10 ? 1 : 1000;
-  const landmarks = estimateLandmarksFromMesh(primary, unitScaleMm);
+  const landmarks = resolveMeshLandmarks(primary, unitScaleMm);
 
   return {
     job_id: `local-${Date.now()}`,

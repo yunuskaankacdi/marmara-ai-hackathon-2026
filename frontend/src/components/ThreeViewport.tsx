@@ -8,6 +8,7 @@ import { NoseDeformer } from '../three/noseDeformer';
 import type {
   AnatomicalMetricSnapshot,
   CompareMode,
+  DeformerMode,
   Landmarks3D,
   NoseToolValues,
   ProjectedLabelBadge,
@@ -26,6 +27,7 @@ export interface SceneHandle {
 interface ThreeViewportProps {
   reconstruction: ReconstructionResult;
   toolValues: NoseToolValues;
+  deformerMode: DeformerMode;
   compareMode: CompareMode;
   activeView: ViewId;
   viewTriggerSeq: number;
@@ -33,6 +35,7 @@ interface ThreeViewportProps {
   showHeatmap: boolean;
   peekOriginal: boolean;
   onSceneReady: (handle: SceneHandle) => void;
+  onHasMorphTargetsChange?: (hasMorphs: boolean) => void;
   onMetricsUpdate: (
     beforeMetrics: AnatomicalMetricSnapshot,
     afterMetrics: AnatomicalMetricSnapshot,
@@ -49,19 +52,24 @@ interface OverlaySnapshot {
 }
 
 function addClinicalLights(scene: THREE.Scene): void {
-  const hemi = new THREE.HemisphereLight(0xfffaf4, 0xd8e4f0, 1.45);
+  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.98);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8ee, 1.7);
-  keyLight.position.set(1.2, 1.4, 2.2);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.55);
+  keyLight.position.set(1.3, 1.5, 2.2);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xeef5ff, 0.85);
-  fillLight.position.set(-1.6, 0.4, 1.6);
+  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.62);
+  fillLight.position.set(-1.6, 0.35, 1.55);
   scene.add(fillLight);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.52);
-  rimLight.position.set(0, 1.5, -2.0);
+  // Soft lower bounce light illuminates nostrils, columella & subnasale in Alt (Basal) view
+  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.38);
+  basalFill.position.set(0.0, -1.6, 1.7);
+  scene.add(basalFill);
+
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.5);
+  rimLight.position.set(0, 1.4, -2.0);
   scene.add(rimLight);
 }
 
@@ -75,6 +83,7 @@ function shortestAngleDiff(from: number, to: number): number {
 export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   reconstruction,
   toolValues,
+  deformerMode,
   compareMode,
   activeView,
   viewTriggerSeq,
@@ -82,6 +91,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   showHeatmap,
   peekOriginal,
   onSceneReady,
+  onHasMorphTargetsChange,
   onMetricsUpdate,
   onViewManualChange,
 }) => {
@@ -127,6 +137,9 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   } | null>(null);
 
   const propsRef = useRef({
+    toolValues,
+    showHeatmap,
+    deformerMode,
     compareMode,
     showMeasurements,
     peekOriginal,
@@ -134,6 +147,9 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     onViewManualChange,
   });
   propsRef.current = {
+    toolValues,
+    showHeatmap,
+    deformerMode,
     compareMode,
     showMeasurements,
     peekOriginal,
@@ -154,7 +170,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.05;
+    renderer.toneMappingExposure = 1.0;
     renderer.autoClear = false;
     renderer.domElement.className = 'three-canvas';
     container.appendChild(renderer.domElement);
@@ -438,11 +454,16 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
         eng.camera.updateProjectionMatrix();
         eng.controls.update();
 
+        const activeMorphTargets = loaded.morphTargets ?? reconstruction.morph_targets;
+        onHasMorphTargetsChange?.(
+          Boolean(activeMorphTargets && Object.keys(activeMorphTargets).length > 0),
+        );
+
         const deformer = new NoseDeformer(
           loaded.afterMesh,
           loaded.unitScaleMm,
           loaded.landmarks,
-          loaded.morphTargets ?? reconstruction.morph_targets,
+          activeMorphTargets,
         );
         eng.deformer = deformer;
 
@@ -452,13 +473,18 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
         );
         eng.beforeMetrics = beforeMetrics;
 
-        const deformedLandmarks = deformer.applyValues(toolValues, showHeatmap);
+        const latestProps = propsRef.current;
+        const deformedLandmarks = deformer.applyValues(
+          latestProps.toolValues,
+          latestProps.showHeatmap,
+          latestProps.deformerMode,
+        );
         eng.deformedLandmarks = deformedLandmarks;
 
         const afterMetrics = computeAnatomicalMetrics(
           deformedLandmarks,
           loaded.unitScaleMm,
-          toolValues,
+          latestProps.toolValues,
         );
         eng.afterMetrics = afterMetrics;
         setMaxDispMm(deformer.maxDisplacementMm);
@@ -486,12 +512,16 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reconstruction]);
 
-  // Apply real-time 60 FPS nose deformation whenever sliders or heatmap toggle change
+  // Apply real-time 60 FPS nose deformation whenever sliders, A/B mode or heatmap toggle change
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng || !eng.deformer || !eng.loaded || !eng.beforeMetrics) return;
 
-    const deformedLandmarks = eng.deformer.applyValues(toolValues, showHeatmap);
+    const deformedLandmarks = eng.deformer.applyValues(
+      toolValues,
+      showHeatmap,
+      deformerMode,
+    );
     eng.deformedLandmarks = deformedLandmarks;
 
     const afterMetrics = computeAnatomicalMetrics(
@@ -502,7 +532,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     eng.afterMetrics = afterMetrics;
     setMaxDispMm(eng.deformer.maxDisplacementMm);
     onMetricsUpdate(eng.beforeMetrics, afterMetrics, eng.deformer.maxDisplacementMm);
-  }, [toolValues, showHeatmap, onMetricsUpdate]);
+  }, [toolValues, showHeatmap, deformerMode, onMetricsUpdate]);
 
   // Animate camera smoothly to selected canonical view
   useEffect(() => {

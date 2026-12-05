@@ -35,19 +35,23 @@ function positionCameraForView(
 }
 
 function setupClinicalLighting(scene: THREE.Scene): void {
-  const hemi = new THREE.HemisphereLight(0xfffaf4, 0xdbe6f2, 1.45);
+  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.98);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8ee, 1.7);
-  keyLight.position.set(1.2, 1.4, 2.2);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.55);
+  keyLight.position.set(1.3, 1.5, 2.2);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xeef5ff, 0.85);
-  fillLight.position.set(-1.6, 0.4, 1.6);
+  const fillLight = new THREE.DirectionalLight(0xeef4fc, 0.62);
+  fillLight.position.set(-1.6, 0.35, 1.55);
   scene.add(fillLight);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.55);
-  rimLight.position.set(0, 1.5, -2.0);
+  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.38);
+  basalFill.position.set(0.0, -1.6, 1.7);
+  scene.add(basalFill);
+
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.5);
+  rimLight.position.set(0, 1.4, -2.0);
   scene.add(rimLight);
 }
 
@@ -83,7 +87,7 @@ export async function generateSixViewPaftaCanvas(params: {
   renderer.setPixelRatio(1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.0;
 
   const sceneBefore = new THREE.Scene();
   sceneBefore.background = new THREE.Color('#f1f5f9');

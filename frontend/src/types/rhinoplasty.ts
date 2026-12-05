@@ -24,6 +24,8 @@ export type NoseToolValues = Record<NoseToolId, number>;
 
 export type CompareMode = 'single' | 'side_by_side' | 'curtain';
 
+export type DeformerMode = 'hybrid' | 'procedural';
+
 export type MediaSlotId =
   | 'front'
   | 'oblique_right'
