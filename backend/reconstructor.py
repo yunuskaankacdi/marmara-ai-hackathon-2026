@@ -704,23 +704,24 @@ class KatanReconstructor:
             # Restrict texture projection to front/side head & upper-neck (never project shirt/collar or behind-head background)
             above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.030)
 
-            # Tight Z-buffer occlusion test via dense surface cloud
+            # Tight Z-buffer occlusion test via dense surface cloud (8 mm tolerance blocks eyelid/nostril/lip bleed)
             depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
             np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
-            depth_min = cv2.erode(depth_grid, np.ones((5, 5), np.uint8))
+            depth_min = cv2.erode(depth_grid, np.ones((3, 3), np.uint8))
 
             iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
             iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
-            occ_w = np.clip((depth_min[iv_sq, iu_sq] + 0.022 - z_cam) / 0.012, 0.0, 1.0)
+            occ_w = np.clip((depth_min[iv_sq, iu_sq] + 0.008 - z_cam) / 0.006, 0.0, 1.0)
             not_occluded = occ_w > 0.02
 
             is_frontal = abs(info.yaw_deg) < 16.0
-            cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.35
+            cos_min = 0.25 if is_frontal else 0.35
             in_bounds = (
                 (z_cam > 0.05)
                 & (u_hd >= 1.0) & (u_hd < ow - 2.0)
                 & (v_hd >= 1.0) & (v_hd < oh - 2.0)
             )
+            # Strict normal angle (>= 0.25 frontal, >= 0.35 oblique) + Z-buffer visibility everywhere
             valid = (
                 (cos_theta > cos_min)
                 & in_bounds
@@ -728,10 +729,6 @@ class KatanReconstructor:
                 & above_collar
                 & not_occluded
             )
-            # Force-sample recessed eye sockets & lip corners from frontal photo so they never stay empty/tan
-            if is_frontal:
-                eye_mouth_force = (el_smooth > 0.25) & (cos_theta > -0.15) & in_bounds
-                valid = valid | eye_mouth_force
             if not np.any(valid):
                 continue
 
@@ -771,7 +768,7 @@ class KatanReconstructor:
             # Smooth high-exponent view weighting + strict single-shot frontal lock on eyes/lips
             frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
             video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
-            eff_cos = np.maximum(cos_theta[valid], 0.45 * el_smooth[valid]) if is_frontal else np.maximum(cos_theta[valid], 0.0)
+            eff_cos = np.maximum(cos_theta[valid], 0.0)
             w = (eff_cos ** 2.6) * frontal_boost * video_factor * hull_w[valid] * collar_w[valid] * occ_w[valid]
             if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
                 w *= 1.0 - 0.99 * el_smooth[valid] * ref_valid_mask[valid].astype(np.float64)
@@ -792,21 +789,68 @@ class KatanReconstructor:
 
         tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
         tex_mask[ys[hit], xs[hit]] = 255
-        # Close tiny internal triangle/raster seams first
-        closed_mask = cv2.morphologyEx(tex_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        pinholes = closed_mask - tex_mask
-        if np.any(pinholes > 0):
-            tex = cv2.inpaint(tex, pinholes, 5, cv2.INPAINT_TELEA)
-            tex_mask = closed_mask
 
-        # Trim noisy fringe edge before smooth Voronoi-to-skin extrapolation
+        # Isolate eye & lip UV islands before inpainting so dark eyelashes/lip borders never bleed onto skin
+        eye_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+        lips_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+        masks_pkl = self.flame_pkl_path.parent / "FLAME_masks.pkl" if hasattr(self, "flame_pkl_path") else None
+        is_eye_px = np.any(tris_hit >= 3931, axis=1) | (d_eye_l < 0.72) | (d_eye_r < 0.72)
+        is_lip_px = d_mouth < 0.85
+        if masks_pkl is not None and masks_pkl.exists():
+            try:
+                import pickle
+                with open(masks_pkl, "rb") as mf:
+                    fmasks = pickle.load(mf, encoding="latin1")
+                eye_idx_set = np.asarray(fmasks.get("eye_region", []), dtype=np.int64)
+                lip_idx_set = np.asarray(fmasks.get("lips", []), dtype=np.int64)
+                if len(eye_idx_set) > 0:
+                    is_eye_px = np.any(np.isin(tris_hit, eye_idx_set), axis=1) | np.any(tris_hit >= 3931, axis=1)
+                if len(lip_idx_set) > 0:
+                    is_lip_px = np.any(np.isin(tris_hit, lip_idx_set), axis=1)
+            except Exception:
+                pass
+        eye_uv_mask[ys[is_eye_px], xs[is_eye_px]] = 255
+        lips_uv_mask[ys[is_lip_px], xs[is_lip_px]] = 255
+        feature_uv_mask = cv2.bitwise_or(eye_uv_mask, lips_uv_mask)
+        feature_border_mask = cv2.dilate(feature_uv_mask, np.ones((7, 7), np.uint8))
+
+        # Close tiny internal triangle/raster seams: fill skin-only holes using only valid neighbor skin pixels
+        closed_mask = cv2.morphologyEx(tex_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        pinholes = cv2.subtract(closed_mask, tex_mask)
+        skin_pinholes = cv2.bitwise_and(pinholes, cv2.bitwise_not(feature_uv_mask))
+        if np.any(skin_pinholes > 0):
+            # Temporarily mask out dark eyelash/lip pixels from inpaint neighborhood so they cannot bleed into skin
+            tex_skin_src = tex.copy()
+            skin_only_valid = cv2.bitwise_and(tex_mask, cv2.bitwise_not(feature_border_mask))
+            if np.any(skin_only_valid > 0):
+                tex_skin_src[feature_border_mask > 0] = skin_median
+                inpainted_skin = cv2.inpaint(tex_skin_src, skin_pinholes, 5, cv2.INPAINT_TELEA)
+                tex[skin_pinholes > 0] = inpainted_skin[skin_pinholes > 0]
+            else:
+                tex = cv2.inpaint(tex, skin_pinholes, 5, cv2.INPAINT_TELEA)
+            tex_mask = cv2.bitwise_or(tex_mask, skin_pinholes)
+
+        # Fill isolated eye and lip interior holes separately without cross-bleeding with surrounding skin
+        for feat_mask in (eye_uv_mask, lips_uv_mask):
+            feat_holes = cv2.bitwise_and(pinholes, feat_mask)
+            if np.any(feat_holes > 0):
+                inpainted_feat = cv2.inpaint(tex, feat_holes, 3, cv2.INPAINT_TELEA)
+                tex[feat_holes > 0] = inpainted_feat[feat_holes > 0]
+                tex_mask = cv2.bitwise_or(tex_mask, feat_holes)
+
+        # Trim noisy fringe edge for smooth outer skin/hair blending (keep eyes & lips intact in alpha)
         clean_mask = cv2.erode(tex_mask, np.ones((9, 9), np.uint8))
         if not np.any(clean_mask > 0):
             clean_mask = tex_mask
 
+        # Exclude eye/lip borders only when choosing Voronoi extrapolation sources for outer regions
+        voronoi_src_mask = cv2.bitwise_and(clean_mask, cv2.bitwise_not(feature_border_mask))
+        if not np.any(voronoi_src_mask > 0):
+            voronoi_src_mask = clean_mask
+
         # Nearest-pixel Voronoi extrapolation -> heavy 2D isotropic blur (eliminates horizontal scanline streaks)
         dist_out, (nearest_y, nearest_x) = distance_transform_edt(
-            clean_mask == 0, return_distances=True, return_indices=True
+            voronoi_src_mask == 0, return_distances=True, return_indices=True
         )
         extrap_rgb = tex[nearest_y, nearest_x]
         extrap_smooth = cv2.GaussianBlur(extrap_rgb, (121, 121), 0).astype(np.float32)
