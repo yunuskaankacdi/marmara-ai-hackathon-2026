@@ -161,8 +161,13 @@ class MediaQualityInspector:
             analyses[slot] = analysis
 
             if not analysis.ok:
-                # Extreme profile (±90°) can occasionally fail landmarking; warn instead of blocking optional slot
-                level = "warning" if slot.startswith("profile_") else "error"
+                # Extreme profile (±90°), bottom (basal), or extra hair/top views may fail MediaPipe; warn instead of blocking
+                is_optional_angle = (
+                    slot.startswith("profile_")
+                    or slot == "bottom"
+                    or slot.startswith("extra_")
+                )
+                level = "warning" if is_optional_angle else "error"
                 issues.append(ValidationIssue(slot, level, f"{label} içinde yüz net tespit edilemedi. Aydınlık ve tam kadraj çekim deneyin."))
                 continue
 

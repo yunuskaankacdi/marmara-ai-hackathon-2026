@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import uuid
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
@@ -58,6 +58,8 @@ async def validate_media(
     oblique_left: Optional[UploadFile] = File(None),
     profile_right: Optional[UploadFile] = File(None),
     profile_left: Optional[UploadFile] = File(None),
+    bottom: Optional[UploadFile] = File(None),
+    extra_photos: Optional[List[UploadFile]] = File(None),
     video: Optional[UploadFile] = File(None),
 ) -> dict:
     rec = get_reconstructor()
@@ -67,7 +69,11 @@ async def validate_media(
         "oblique_left": await _decode_upload_bgr(oblique_left),
         "profile_right": await _decode_upload_bgr(profile_right),
         "profile_left": await _decode_upload_bgr(profile_left),
+        "bottom": await _decode_upload_bgr(bottom),
     }
+    if extra_photos:
+        for idx, up in enumerate(extra_photos):
+            images[f"extra_{idx}"] = await _decode_upload_bgr(up)
     valid, issues, _ = rec.qc.validate_slot_images({k: v for k, v in images.items() if v is not None or k in ("front", "oblique_right", "oblique_left")})
     if video is not None:
         raw_v = await video.read()
@@ -83,6 +89,8 @@ async def reconstruct(
     oblique_left: UploadFile = File(...),
     profile_right: Optional[UploadFile] = File(None),
     profile_left: Optional[UploadFile] = File(None),
+    bottom: Optional[UploadFile] = File(None),
+    extra_photos: Optional[List[UploadFile]] = File(None),
     video: Optional[UploadFile] = File(None),
 ) -> dict:
     rec = get_reconstructor()
@@ -99,10 +107,16 @@ async def reconstruct(
             ("oblique_left", oblique_left),
             ("profile_right", profile_right),
             ("profile_left", profile_left),
+            ("bottom", bottom),
         ):
             img = await _decode_upload_bgr(up)
             if img is not None:
                 images[slot] = img
+        if extra_photos:
+            for idx, up in enumerate(extra_photos):
+                img = await _decode_upload_bgr(up)
+                if img is not None:
+                    images[f"extra_{idx}"] = img
 
         if video is not None:
             raw_v = await video.read()

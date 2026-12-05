@@ -160,7 +160,7 @@ class KatanReconstructor:
         * np.clip((vt[:, 2] - 0.032) / 0.010, 0.0, 1.0)
     )
     self.freedom_weights = (
-        np.clip(smooth_face_w + 0.45 * smooth_nose_w, 0.0, 1.45)
+        np.clip(smooth_face_w + 0.75 * smooth_nose_w, 0.0, 1.75)
         * is_skin.astype(np.float32)
     ).astype(np.float32)
 
@@ -264,7 +264,7 @@ class KatanReconstructor:
     lm_weights = []
     dense_face_pts = []
 
-    nose_flame_ids = {3564, 3553, 3552}
+    nose_flame_ids = {3564, 3553, 3552, 3548, 1611, 2744, 3571}
 
     for s_idx, info in enumerate(sq_analyses):
       if not info.ok or info.landmarks_2d is None:
@@ -275,7 +275,7 @@ class KatanReconstructor:
 
       # Prefer crisp still photos for 3D landmarks (avoid motion-blurred/blinking video frames)
       if abs_yaw < 55.0 and not (is_video_frame and still_ok >= 2):
-        nose_view_boost = 1.35 if abs_yaw >= 22.0 else 0.9
+        nose_view_boost = 1.85 if abs_yaw >= 22.0 else 1.35
         for mp_idx, fl_idx, wt in MP_TO_FLAME_LANDMARKS:
           px = int(np.clip(round(lms[mp_idx, 0] * (W - 1)), 1, W - 2))
           py = int(np.clip(round(lms[mp_idx, 1] * (H - 1)), 1, H - 2))
@@ -306,8 +306,8 @@ class KatanReconstructor:
       mask = (sub_conf >= conf_thresh) & np.isfinite(sub_pts).all(axis=-1)
       valid = sub_pts[mask]
       if len(valid) > 0:
-        # Subsample deterministically to ~1800 pts per view for blazingly fast GPU fitting
-        step = max(1, len(valid) // 1800)
+        # Subsample deterministically to ~2600 pts per view for high-fidelity nose geometry
+        step = max(1, len(valid) // 2600)
         dense_face_pts.append(valid[::step])
 
     if len(src_lm_pts) < 4:
@@ -443,8 +443,8 @@ class KatanReconstructor:
     offset = torch.zeros_like(verts_stage1, requires_grad=True)
     base_edge_diff = verts_stage1[edge_u_t] - verts_stage1[edge_v_t]
 
-    opt2 = torch.optim.Adam([offset], lr=0.0014)
-    for _ in range(65):
+    opt2 = torch.optim.Adam([offset], lr=0.0015)
+    for _ in range(115):
       opt2.zero_grad()
       cur_verts = verts_stage1 + offset * freedom
 
@@ -469,10 +469,10 @@ class KatanReconstructor:
       loss_mag = torch.mean((offset * freedom) ** 2)
 
       loss = (
-          6.5 * loss_lm
-          + 19.0 * loss_fit
-          + 82.0 * loss_smooth
-          + 1.1 * loss_mag
+          8.5 * loss_lm
+          + 26.0 * loss_fit
+          + 58.0 * loss_smooth
+          + 0.9 * loss_mag
       )
       loss.backward()
       opt2.step()
@@ -1155,16 +1155,21 @@ class KatanReconstructor:
         "oblique_left",
         "profile_right",
         "profile_left",
+        "bottom",
     ]
+    extra_slots = sorted(k for k in slot_images_bgr if k.startswith("extra_"))
     orig_bgr_list: List[np.ndarray] = []
-    for s in ordered_slots:
+    for s in ordered_slots + extra_slots:
       if s in slot_images_bgr and slot_images_bgr[s] is not None:
         orig_bgr_list.append(slot_images_bgr[s])
 
+    # Keep total VGGT batch <= 8 frames so 8 GB VRAM stays safe
+    if len(orig_bgr_list) > 8:
+      orig_bgr_list = orig_bgr_list[:8]
+
     video_frames_used = 0
-    if video_path is not None and video_path.exists():
-      # Keep total VGGT batch <= 7 frames so 8 GB VRAM stays comfortably safe (~5.5 GB peak)
-      max_v = max(1, min(2, 7 - len(orig_bgr_list)))
+    if video_path is not None and video_path.exists() and len(orig_bgr_list) < 8:
+      max_v = max(1, min(2, 8 - len(orig_bgr_list)))
       vframes = self.qc.extract_best_video_frames(video_path, max_frames=max_v)
       for vf, _ in vframes:
         orig_bgr_list.append(vf)
