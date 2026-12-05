@@ -142,7 +142,13 @@ class KatanReconstructor:
         from vggt.models.vggt import VGGT
         local_vggt = self.root / "assets" / "vggt_model"
         local_weights = local_vggt / "model.safetensors"
-        if local_weights.exists() and local_weights.stat().st_size > 4_000_000_000:
+        if local_weights.exists():
+            if local_weights.stat().st_size < 4_500_000_000:
+                mb = local_weights.stat().st_size / (1024 * 1024)
+                raise RuntimeError(
+                    f"VGGT model ağırlıkları henüz indiriliyor ({mb:.0f} MB / ~4790 MB). "
+                    "Lütfen birkaç dakika sonra tekrar deneyin."
+                )
             self._vggt = VGGT.from_pretrained(str(local_vggt)).to(self.device).eval()
         else:
             self._vggt = VGGT.from_pretrained("facebook/VGGT-1B-Commercial").to(self.device).eval()
