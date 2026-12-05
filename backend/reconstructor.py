@@ -506,13 +506,20 @@ class KatanReconstructor:
         pts_vggt_world = ((pts_uv - t_align[None, :]) @ r_align) / s_align
         verts_vggt_world = ((verts_m - t_align[None, :]) @ r_align) / s_align
 
-        # Dense triangle-filled occlusion cloud (vertices + centroids + edge midpoints) eliminates sparse Z-buffer holes
-        tri_v = verts_vggt_world[faces]
+        # Dense triangle-filled occlusion cloud in both VGGT world space and FLAME space
+        tri_v_vggt = verts_vggt_world[faces]
         occ_pts_vggt = np.vstack([
             verts_vggt_world,
-            tri_v.mean(axis=1),
-            0.5 * (tri_v[:, 0] + tri_v[:, 1]),
-            0.5 * (tri_v[:, 1] + tri_v[:, 2]),
+            tri_v_vggt.mean(axis=1),
+            0.5 * (tri_v_vggt[:, 0] + tri_v_vggt[:, 1]),
+            0.5 * (tri_v_vggt[:, 1] + tri_v_vggt[:, 2]),
+        ])
+        tri_v_flame = verts_m[faces]
+        occ_pts_flame = np.vstack([
+            verts_m,
+            tri_v_flame.mean(axis=1),
+            0.5 * (tri_v_flame[:, 0] + tri_v_flame[:, 1]),
+            0.5 * (tri_v_flame[:, 1] + tri_v_flame[:, 2]),
         ])
 
         accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
@@ -569,73 +576,102 @@ class KatanReconstructor:
             if not info.ok or info.landmarks_2d is None:
                 continue
 
-            ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
-            K = intri_vggt[idx_cam]    # (3, 3) on 518x518 padded image
-            R_cam = ext[:3, :3].astype(np.float64)
-            t_cam = ext[:3, 3].astype(np.float64)
+            oh, ow = bgr.shape[:2]
+            lms_sq = info.landmarks_2d * meta["size"]
+            lms_hd_float = np.stack([
+                lms_sq[:, 0] / meta["scale"] - meta["left"],
+                lms_sq[:, 1] / meta["scale"] - meta["top"],
+            ], axis=1)
 
-            # Fine camera pose alignment via solvePnP + LM refinement (pixel-locks eyes/lips without touching mesh)
-            if abs(info.yaw_deg) < 55.0:
+            # Prefer direct FLAME -> HD image solvePnP (SOLVEPNP_SQPNP + LM) so turning-head VGGT drift never shifts eyes/lips
+            use_flame_pnp = False
+            R_fl = np.eye(3, dtype=np.float64)
+            t_fl = np.zeros(3, dtype=np.float64)
+            K_hd = np.eye(3, dtype=np.float64)
+
+            if abs(info.yaw_deg) < 62.0:
                 try:
-                    pnp_obj = []
-                    pnp_img = []
+                    pnp_obj_fl = []
+                    pnp_img_hd = []
                     for mp_i, fl_i, _ in MP_TO_FLAME_LANDMARKS:
                         u_n, v_n = float(info.landmarks_2d[mp_i, 0]), float(info.landmarks_2d[mp_i, 1])
                         if 0.02 < u_n < 0.98 and 0.02 < v_n < 0.98:
-                            pnp_obj.append(verts_vggt_world[fl_i])
-                            pnp_img.append([u_n * (meta["size"] - 1), v_n * (meta["size"] - 1)])
-                    if len(pnp_obj) >= 8:
-                        obj_arr = np.asarray(pnp_obj, dtype=np.float64)
-                        img_arr = np.asarray(pnp_img, dtype=np.float64)
-                        K64 = K.astype(np.float64)
-                        rvec0, _ = cv2.Rodrigues(R_cam)
-                        tvec0 = t_cam.reshape(3, 1).copy()
-                        proj0, _ = cv2.projectPoints(obj_arr, rvec0, tvec0, K64, None)
-                        err0 = float(np.sqrt(np.mean(np.sum((proj0.reshape(-1, 2) - img_arr) ** 2, axis=1))))
-                        ok_pnp, rvec1, tvec1 = cv2.solvePnP(
-                            obj_arr, img_arr, K64, None,
-                            rvec=rvec0.copy(), tvec=tvec0.copy(),
-                            useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+                            pnp_obj_fl.append(verts_m[fl_i])
+                            pnp_img_hd.append(lms_hd_float[mp_i])
+                    if len(pnp_obj_fl) >= 8:
+                        obj_arr = np.asarray(pnp_obj_fl, dtype=np.float64)
+                        img_arr = np.asarray(pnp_img_hd, dtype=np.float64)
+                        f_hd = 1.2 * float(max(oh, ow))
+                        K_hd = np.array(
+                            [[f_hd, 0.0, ow * 0.5], [0.0, f_hd, oh * 0.5], [0.0, 0.0, 1.0]],
+                            dtype=np.float64,
+                        )
+                        ok_pnp, rvec_fl, tvec_fl = cv2.solvePnP(
+                            obj_arr, img_arr, K_hd, None, flags=cv2.SOLVEPNP_SQPNP
                         )
                         if ok_pnp:
-                            rvec1, tvec1 = cv2.solvePnPRefineLM(obj_arr, img_arr, K64, None, rvec1, tvec1)
-                            proj1, _ = cv2.projectPoints(obj_arr, rvec1, tvec1, K64, None)
-                            err1 = float(np.sqrt(np.mean(np.sum((proj1.reshape(-1, 2) - img_arr) ** 2, axis=1))))
-                            R1, _ = cv2.Rodrigues(rvec1)
-                            t1_vec = tvec1.reshape(3)
-                            rot_deg = float(np.degrees(np.arccos(np.clip((np.trace(R_cam.T @ R1) - 1.0) * 0.5, -1.0, 1.0))))
-                            t_rel = float(np.linalg.norm(t1_vec - t_cam) / max(np.linalg.norm(t_cam), 1e-4))
-                            if err1 < err0 * 0.98 and rot_deg < 12.0 and t_rel < 0.18:
-                                R_cam, t_cam = R1, t1_vec
+                            rvec_fl, tvec_fl = cv2.solvePnPRefineLM(obj_arr, img_arr, K_hd, None, rvec_fl, tvec_fl)
+                            proj_fl, _ = cv2.projectPoints(obj_arr, rvec_fl, tvec_fl, K_hd, None)
+                            err_px = float(np.sqrt(np.mean(np.sum((proj_fl.reshape(-1, 2) - img_arr) ** 2, axis=1))))
+                            if err_px < 18.0 and float(tvec_fl.ravel()[2]) > 0.05:
+                                R_fl, _ = cv2.Rodrigues(rvec_fl)
+                                t_fl = tvec_fl.reshape(3)
+                                use_flame_pnp = True
                 except Exception:
-                    pass
+                    use_flame_pnp = False
 
-            # Camera center in FLAME space: C_vggt = -R_cam.T @ t_cam
-            cam_center_vggt = -R_cam.T @ t_cam
-            cam_center_flame = s_align * (r_align @ cam_center_vggt) + t_align
+            if use_flame_pnp:
+                cam_center_flame = -R_fl.T @ t_fl
+                view_dirs = cam_center_flame[None, :] - pts_uv
+                view_dirs /= np.maximum(np.linalg.norm(view_dirs, axis=1, keepdims=True), 1e-8)
+                cos_theta = np.sum(nrms_uv * view_dirs, axis=1)
 
-            view_dirs = cam_center_flame[None, :] - pts_uv
-            view_dirs /= np.maximum(np.linalg.norm(view_dirs, axis=1, keepdims=True), 1e-8)
-            cos_theta = np.sum(nrms_uv * view_dirs, axis=1)
+                p_cam = (pts_uv @ R_fl.T) + t_fl[None, :]
+                z_cam = p_cam[:, 2]
+                proj_hd = p_cam @ K_hd.T
+                u_hd = proj_hd[:, 0] / np.maximum(z_cam, 1e-6)
+                v_hd = proj_hd[:, 1] / np.maximum(z_cam, 1e-6)
+                u_sq = (u_hd + meta["left"]) * meta["scale"]
+                v_sq = (v_hd + meta["top"]) * meta["scale"]
 
-            # Project UV surface points into camera
-            p_cam = (pts_vggt_world @ R_cam.T) + t_cam[None, :]
-            z_cam = p_cam[:, 2]
-            proj = p_cam @ K.T
-            u_sq = proj[:, 0] / np.maximum(z_cam, 1e-6)
-            v_sq = proj[:, 1] / np.maximum(z_cam, 1e-6)
+                vc = (occ_pts_flame @ R_fl.T) + t_fl[None, :]
+                vp = vc @ K_hd.T
+                vu_hd = vp[:, 0] / np.maximum(vc[:, 2], 1e-6)
+                vv_hd = vp[:, 1] / np.maximum(vc[:, 2], 1e-6)
+                vu = np.clip(np.round((vu_hd + meta["left"]) * meta["scale"]).astype(np.int32), 0, 517)
+                vv = np.clip(np.round((vv_hd + meta["top"]) * meta["scale"]).astype(np.int32), 0, 517)
+            else:
+                ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
+                K = intri_vggt[idx_cam]    # (3, 3) on 518x518 padded image
+                R_cam = ext[:3, :3].astype(np.float64)
+                t_cam = ext[:3, 3].astype(np.float64)
 
-            # Map 518x518 square coords back to original HD image coords
-            u_hd = u_sq / meta["scale"] - meta["left"]
-            v_hd = v_sq / meta["scale"] - meta["top"]
-            oh, ow = bgr.shape[:2]
+                # Camera center in FLAME space: C_vggt = -R_cam.T @ t_cam
+                cam_center_vggt = -R_cam.T @ t_cam
+                cam_center_flame = s_align * (r_align @ cam_center_vggt) + t_align
+
+                view_dirs = cam_center_flame[None, :] - pts_uv
+                view_dirs /= np.maximum(np.linalg.norm(view_dirs, axis=1, keepdims=True), 1e-8)
+                cos_theta = np.sum(nrms_uv * view_dirs, axis=1)
+
+                # Project UV surface points into camera
+                p_cam = (pts_vggt_world @ R_cam.T) + t_cam[None, :]
+                z_cam = p_cam[:, 2]
+                proj = p_cam @ K.T
+                u_sq = proj[:, 0] / np.maximum(z_cam, 1e-6)
+                v_sq = proj[:, 1] / np.maximum(z_cam, 1e-6)
+
+                # Map 518x518 square coords back to original HD image coords
+                u_hd = u_sq / meta["scale"] - meta["left"]
+                v_hd = v_sq / meta["scale"] - meta["top"]
+
+                vc = (occ_pts_vggt @ R_cam.T) + t_cam[None, :]
+                vp = vc @ K.T
+                vu = np.clip(np.round(vp[:, 0] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
+                vv = np.clip(np.round(vp[:, 1] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
 
             # Build proportional MediaPipe convex-hull mask + soft interior feather in HD coords
-            lms_sq = info.landmarks_2d * meta["size"]
-            lms_hd = np.stack([
-                lms_sq[:, 0] / meta["scale"] - meta["left"],
-                lms_sq[:, 1] / meta["scale"] - meta["top"],
-            ], axis=1).astype(np.int32)
+            lms_hd = lms_hd_float.astype(np.int32)
             fw = max(20, int(lms_hd[:, 0].max() - lms_hd[:, 0].min()))
             fh = max(20, int(lms_hd[:, 1].max() - lms_hd[:, 1].min()))
             hull = cv2.convexHull(lms_hd)
@@ -661,10 +697,6 @@ class KatanReconstructor:
             above_collar = (pts_uv[:, 1] > -0.095) & (pts_uv[:, 2] > -0.030)
 
             # Tight Z-buffer occlusion test via dense surface cloud
-            vc = (occ_pts_vggt @ R_cam.T) + t_cam[None, :]
-            vp = vc @ K.T
-            vu = np.clip(np.round(vp[:, 0] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
-            vv = np.clip(np.round(vp[:, 1] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
             depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
             np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
             depth_min = cv2.erode(depth_grid, np.ones((5, 5), np.uint8))
@@ -676,15 +708,22 @@ class KatanReconstructor:
 
             is_frontal = abs(info.yaw_deg) < 16.0
             cos_min = np.where(el_smooth > 0.15, 0.04, 0.28) if is_frontal else 0.28
-            valid = (
-                (cos_theta > cos_min)
-                & (z_cam > 0.05)
+            in_bounds = (
+                (z_cam > 0.05)
                 & (u_hd >= 1.0) & (u_hd < ow - 2.0)
                 & (v_hd >= 1.0) & (v_hd < oh - 2.0)
+            )
+            valid = (
+                (cos_theta > cos_min)
+                & in_bounds
                 & inside_face_hull
                 & above_collar
                 & not_occluded
             )
+            # Force-sample recessed eye sockets & lip corners from frontal photo so they never stay empty/tan
+            if is_frontal:
+                eye_mouth_force = (el_smooth > 0.25) & (cos_theta > -0.15) & in_bounds
+                valid = valid | eye_mouth_force
             if not np.any(valid):
                 continue
 
