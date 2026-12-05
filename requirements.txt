@@ -1,7 +1,16 @@
-google-genai>=2.30.1
-fastapi
-uvicorn
-pydantic
-python-dotenv
-supabase
-httpx
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.0.0
+python-dotenv>=1.0.0
+python-multipart>=0.0.9
+numpy>=1.26.0
+scipy>=1.13.0
+pillow>=10.0.0
+opencv-python>=4.10.0
+mediapipe>=0.10.14
+trimesh>=4.4.0
+huggingface-hub>=0.25.0
+einops>=0.8.0
+safetensors>=0.4.5
+# Install PyTorch CUDA separately for RTX 4060:
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126

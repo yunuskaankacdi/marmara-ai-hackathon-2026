@@ -1,0 +1,664 @@
+"""VGGT-1B-Commercial + FLAME 2023 Open 3D Head & Nose Reconstruction Pipeline.
+
+Designed for 8 GB VRAM (RTX 4060) with bfloat16/float16 autocast, two-stage
+FLAME fitting (global shape + non-rigid nose refinement), and multi-view HD
+UV texture blending.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from dotenv import load_dotenv
+from PIL import Image
+
+from backend.flame_model import (
+    UNIT_SCALE_MM,
+    align_and_scale_vertices,
+    compute_face_uvs,
+    extract_anatomical_landmarks,
+    load_flame_template,
+)
+from backend.glb_exporter import export_head_glb
+from backend.nose_tools import NOSE_TOOLS, compute_nose_morph_targets
+from backend.qc import FrameAnalysis, MediaQualityInspector
+
+# Mapping between MediaPipe 478 landmark indices and FLAME 5023 template vertex indices
+MP_TO_FLAME_LANDMARKS: List[Tuple[int, int, float]] = [
+    (1, 3564, 2.5),    # pronasale (nose tip) - high weight
+    (168, 3553, 2.0),  # sellion / bridge root
+    (9, 3704, 1.5),    # glabella
+    (2, 3552, 2.0),    # subnasale
+    (263, 1033, 1.8),  # left eye outer corner
+    (33, 2382, 1.8),   # right eye outer corner
+    (362, 2119, 1.5),  # left eye inner corner
+    (133, 3146, 1.5),  # right eye inner corner
+    (291, 1717, 1.2),  # mouth left corner
+    (61, 2834, 1.2),   # mouth right corner
+    (152, 3414, 1.2),  # chin bottom
+]
+
+
+def umeyama_similarity(src: np.ndarray, dst: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Compute similarity transform (s, R, t) such that dst ~= s * (R @ src.T).T + t."""
+    assert src.shape == dst.shape and src.shape[0] >= 3
+    mu_src = src.mean(axis=0)
+    mu_dst = dst.mean(axis=0)
+    src_c = src - mu_src
+    dst_c = dst - mu_dst
+
+    cov = (dst_c.T @ src_c) / src.shape[0]
+    u, s_vals, vt = np.linalg.svd(cov)
+    d = np.ones(3, dtype=np.float64)
+    if np.linalg.det(u) * np.linalg.det(vt) < 0:
+        d[-1] = -1.0
+    r = u @ np.diag(d) @ vt
+    var_src = np.sum(src_c ** 2) / src.shape[0]
+    scale = float(np.sum(s_vals * d) / max(var_src, 1e-8))
+    t = mu_dst - scale * (r @ mu_src)
+    return scale, r, t
+
+
+def build_edge_list(faces: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return unique undirected mesh edge index arrays (src_idx, dst_idx)."""
+    e01 = faces[:, [0, 1]]
+    e12 = faces[:, [1, 2]]
+    e20 = faces[:, [2, 0]]
+    edges = np.vstack([e01, e12, e20])
+    edges = np.sort(edges, axis=1)
+    edges = np.unique(edges, axis=0)
+    return edges[:, 0], edges[:, 1]
+
+
+def pad_to_square_rgb(bgr_img: np.ndarray, target_size: int = 518) -> Tuple[np.ndarray, dict]:
+    """Pad BGR image to square and resize for VGGT while keeping exact pixel mapping."""
+    h, w = bgr_img.shape[:2]
+    max_dim = max(h, w)
+    left = (max_dim - w) // 2
+    top = (max_dim - h) // 2
+    scale = target_size / float(max_dim)
+
+    rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+    canvas = np.zeros((max_dim, max_dim, 3), dtype=np.uint8)
+    canvas[top:top + h, left:left + w] = rgb
+    resized = cv2.resize(canvas, (target_size, target_size), interpolation=cv2.INTER_CUBIC)
+    meta = {
+        "orig_w": w,
+        "orig_h": h,
+        "left": left,
+        "top": top,
+        "scale": scale,
+        "size": target_size,
+    }
+    return resized, meta
+
+
+class KatanReconstructor:
+    """End-to-end local GPU 3D head + personalized nose reconstructor."""
+
+    def __init__(self, project_root: str | Path):
+        self.root = Path(project_root)
+        load_dotenv(self.root / ".env")
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.dtype = (
+            torch.bfloat16
+            if (self.device == "cuda" and torch.cuda.is_bf16_supported())
+            else torch.float16
+        )
+
+        self.qc = MediaQualityInspector(self.root / "assets" / "mediapipe" / "face_landmarker.task")
+        self.flame = load_flame_template(self.root / "assets" / "flame" / "flame2023_Open.pkl")
+        self.uvs = compute_face_uvs(self.flame["v_template"])
+        self.edge_u, self.edge_v = build_edge_list(self.flame["faces"])
+
+        # Precompute face & nose vertex masks on FLAME template
+        vt = self.flame["v_template"]
+        self.face_mask = (vt[:, 2] > 0.005) & (np.abs(vt[:, 0]) < 0.088) & (vt[:, 1] > -0.105) & (vt[:, 1] < 0.095)
+        self.nose_mask = (vt[:, 2] > 0.042) & (np.abs(vt[:, 0]) < 0.032) & (vt[:, 1] > -0.028) & (vt[:, 1] < 0.038)
+
+        self._vggt = None
+
+    def ensure_vggt_loaded(self) -> None:
+        if self._vggt is not None:
+            return
+        vggt_repo = str(self.root / "assets" / "vggt_repo")
+        if vggt_repo not in sys.path:
+            sys.path.insert(0, vggt_repo)
+
+        token = os.getenv("HF_TOKEN")
+        if token:
+            from huggingface_hub import login
+            login(token=token, add_to_git_credential=False)
+
+        from vggt.models.vggt import VGGT
+        local_vggt = self.root / "assets" / "vggt_model"
+        local_weights = local_vggt / "model.safetensors"
+        if local_weights.exists() and local_weights.stat().st_size > 4_000_000_000:
+            self._vggt = VGGT.from_pretrained(str(local_vggt)).to(self.device).eval()
+        else:
+            self._vggt = VGGT.from_pretrained("facebook/VGGT-1B-Commercial").to(self.device).eval()
+
+    def _run_vggt(self, sq_rgb_list: List[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Run VGGT forward pass under 8 GB VRAM safety budget and return CPU numpy arrays."""
+        self.ensure_vggt_loaded()
+        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+        # Convert list of (518, 518, 3) uint8 -> tensor (1, S, 3, 518, 518) in [0, 1]
+        arr = np.stack(sq_rgb_list, axis=0).astype(np.float32) / 255.0
+        imgs_t = torch.from_numpy(arr).permute(0, 3, 1, 2).unsqueeze(0).to(self.device)
+        H, W = sq_rgb_list[0].shape[:2]
+
+        with torch.inference_mode():
+            with torch.amp.autocast(self.device, dtype=self.dtype, enabled=(self.device == "cuda")):
+                preds = self._vggt(imgs_t)
+
+            pose_enc = preds["pose_enc"].float()
+            extri, intri = pose_encoding_to_extri_intri(pose_enc, (H, W))
+            world_pts = preds["world_points"].float()  # (1, S, H, W, 3)
+            world_conf = preds["world_points_conf"].float()  # (1, S, H, W)
+
+        extri_np = extri[0].cpu().numpy()      # (S, 3, 4)
+        intri_np = intri[0].cpu().numpy()      # (S, 3, 3)
+        pts_np = world_pts[0].cpu().numpy()    # (S, H, W, 3)
+        conf_np = world_conf[0].cpu().numpy()  # (S, H, W)
+
+        del imgs_t, preds, pose_enc, extri, intri, world_pts, world_conf
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+
+        return extri_np, intri_np, pts_np, conf_np
+
+    def _extract_face_3d_correspondences(
+        self,
+        sq_analyses: List[FrameAnalysis],
+        pts_np: np.ndarray,
+        conf_np: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Extract rigid landmark correspondences and dense 3D face point cloud from VGGT."""
+        S, H, W, _ = pts_np.shape
+        src_lm_pts = []
+        dst_flame_idx = []
+        lm_weights = []
+        dense_face_pts = []
+
+        v_tpl = self.flame["v_template"]
+
+        for s_idx, info in enumerate(sq_analyses):
+            if not info.ok or info.landmarks_2d is None:
+                continue
+            lms = info.landmarks_2d  # normalized [0..1] on 518x518 square image
+
+            # Skip landmarks from extreme side views where some points are self-occluded
+            if abs(info.yaw_deg) < 55.0:
+                for mp_idx, fl_idx, wt in MP_TO_FLAME_LANDMARKS:
+                    px = int(np.clip(round(lms[mp_idx, 0] * (W - 1)), 1, W - 2))
+                    py = int(np.clip(round(lms[mp_idx, 1] * (H - 1)), 1, H - 2))
+                    patch_c = conf_np[s_idx, py - 1:py + 2, px - 1:px + 2]
+                    if patch_c.max() > 0.8:
+                        p3 = pts_np[s_idx, py, px]
+                        if np.isfinite(p3).all():
+                            src_lm_pts.append(p3)
+                            dst_flame_idx.append(fl_idx)
+                            lm_weights.append(wt)
+
+            # Collect dense high-confidence points inside face bounding box (expanded slightly for nose profile)
+            xs = lms[:, 0] * (W - 1)
+            ys = lms[:, 1] * (H - 1)
+            x0 = max(0, int(xs.min() - 12))
+            x1 = min(W, int(xs.max() + 12))
+            y0 = max(0, int(ys.min() - 16))
+            y1 = min(H, int(ys.max() + 12))
+
+            sub_pts = pts_np[s_idx, y0:y1, x0:x1]
+            sub_conf = conf_np[s_idx, y0:y1, x0:x1]
+            conf_thresh = max(1.0, float(np.percentile(sub_conf, 35)))
+            mask = (sub_conf >= conf_thresh) & np.isfinite(sub_pts).all(axis=-1)
+            valid = sub_pts[mask]
+            if len(valid) > 0:
+                # Subsample deterministically to ~1800 pts per view for blazingly fast GPU fitting
+                step = max(1, len(valid) // 1800)
+                dense_face_pts.append(valid[::step])
+
+        if len(src_lm_pts) < 4:
+            raise RuntimeError("3D yüz hizalaması için yeterli güvenilir nokta çıkarılamadı.")
+
+        src_lm = np.asarray(src_lm_pts, dtype=np.float64)
+        dst_idx = np.asarray(dst_flame_idx, dtype=np.int64)
+        w_lm = np.asarray(lm_weights, dtype=np.float64)
+        dense = np.vstack(dense_face_pts).astype(np.float64) if dense_face_pts else src_lm.copy()
+        return src_lm, dst_idx, w_lm, dense
+
+    def _fit_flame_to_vggt(
+        self,
+        src_lm: np.ndarray,
+        dst_idx: np.ndarray,
+        w_lm: np.ndarray,
+        dense_vggt: np.ndarray,
+    ) -> Tuple[np.ndarray, float, np.ndarray, np.ndarray]:
+        """Align VGGT space to FLAME, then fit global FLAME shape + personalized nose geometry."""
+        v_tpl = self.flame["v_template"]
+        dst_lm = v_tpl[dst_idx]
+
+        # Stage 0: Initial Umeyama alignment (VGGT world -> FLAME meters)
+        # Use median per FLAME vertex if multiple views contributed to same landmark
+        unique_idx = np.unique(dst_idx)
+        u_src = np.array([np.median(src_lm[dst_idx == idx], axis=0) for idx in unique_idx])
+        u_dst = v_tpl[unique_idx]
+        s0, r0, t0 = umeyama_similarity(u_src, u_dst)
+
+        def apply_sim(pts: np.ndarray, s: float, r: np.ndarray, t: np.ndarray) -> np.ndarray:
+            return s * (pts @ r.T) + t[None, :]
+
+        lm_aligned = apply_sim(src_lm, s0, r0, t0)
+        dense_aligned = apply_sim(dense_vggt, s0, r0, t0)
+
+        # Keep only dense points within plausible head bounding radius of FLAME template
+        dist_center = np.linalg.norm(dense_aligned - np.array([[0.0, -0.01, 0.02]]), axis=1)
+        dense_aligned = dense_aligned[dist_center < 0.16]
+        if len(dense_aligned) < 100:
+            dense_aligned = lm_aligned.copy()
+
+        # Move tensors to CUDA for sub-2-second optimization
+        dev = self.device
+        v_tpl_t = torch.tensor(v_tpl, dtype=torch.float32, device=dev)
+        shapedirs_t = torch.tensor(self.flame["shape_dirs"][:, :, :80], dtype=torch.float32, device=dev)
+        lm_obs_t = torch.tensor(lm_aligned, dtype=torch.float32, device=dev)
+        lm_idx_t = torch.tensor(dst_idx, dtype=torch.long, device=dev)
+        lm_w_t = torch.tensor(w_lm, dtype=torch.float32, device=dev).unsqueeze(-1)
+        dense_t = torch.tensor(dense_aligned, dtype=torch.float32, device=dev)
+
+        face_mask_t = torch.tensor(self.face_mask, dtype=torch.bool, device=dev)
+        nose_mask_t = torch.tensor(self.nose_mask, dtype=torch.bool, device=dev)
+        edge_u_t = torch.tensor(self.edge_u, dtype=torch.long, device=dev)
+        edge_v_t = torch.tensor(self.edge_v, dtype=torch.long, device=dev)
+
+        # Stage 1: Global FLAME shape betas + fine alignment refinement
+        beta = torch.zeros(80, dtype=torch.float32, device=dev, requires_grad=True)
+        d_scale = torch.tensor(1.0, dtype=torch.float32, device=dev, requires_grad=True)
+        d_trans = torch.zeros(3, dtype=torch.float32, device=dev, requires_grad=True)
+
+        opt1 = torch.optim.Adam([beta, d_scale, d_trans], lr=0.04)
+        for _ in range(75):
+            opt1.zero_grad()
+            verts = v_tpl_t + torch.einsum("ijk,k->ij", shapedirs_t, beta)
+            pred_lm = verts[lm_idx_t]
+            target_lm = lm_obs_t * d_scale + d_trans[None, :]
+            loss_lm = torch.mean(lm_w_t * (pred_lm - target_lm) ** 2)
+
+            # One-way Chamfer from dense VGGT face points to FLAME face vertices
+            face_v = verts[face_mask_t]
+            target_dense = dense_t * d_scale + d_trans[None, :]
+            dists = torch.cdist(target_dense.unsqueeze(0), face_v.unsqueeze(0)).squeeze(0)  # (M, F)
+            min_d, _ = dists.min(dim=1)
+            # Robust Huber-like clamp (ignore background outliers > 18 mm)
+            loss_chamfer = torch.mean(torch.clamp(min_d, max=0.018) ** 2)
+
+            loss_reg = 2e-4 * torch.mean(beta ** 2)
+            loss = 10.0 * loss_lm + 25.0 * loss_chamfer + loss_reg
+            loss.backward()
+            opt1.step()
+
+        with torch.no_grad():
+            s_final = float(s0 * d_scale.item())
+            r_final = r0
+            t_final = t0 * d_scale.item() + d_trans.detach().cpu().numpy()
+            verts_stage1 = (v_tpl_t + torch.einsum("ijk,k->ij", shapedirs_t, beta)).detach()
+            dense_final_t = (dense_t * d_scale + d_trans[None, :]).detach()
+            lm_final_t = (lm_obs_t * d_scale + d_trans[None, :]).detach()
+
+        # Stage 2: Non-rigid face & personalized nose refinement (preserves exact FLAME topology)
+        offset = torch.zeros_like(verts_stage1, requires_grad=True)
+        # Allow higher flexibility on nose & face, zero on back/neck
+        freedom = torch.zeros((len(v_tpl), 1), dtype=torch.float32, device=dev)
+        freedom[face_mask_t] = 1.0
+        freedom[nose_mask_t] = 1.4
+
+        # Base edge vectors for Laplacian smoothness preservation
+        base_edge_diff = verts_stage1[edge_u_t] - verts_stage1[edge_v_t]
+
+        opt2 = torch.optim.Adam([offset], lr=0.0018)
+        for _ in range(70):
+            opt2.zero_grad()
+            cur_verts = verts_stage1 + offset * freedom
+
+            # Landmark fidelity
+            loss_lm = torch.mean(lm_w_t * (cur_verts[lm_idx_t] - lm_final_t) ** 2)
+
+            # Bilateral surface fit on face & nose
+            face_v = cur_verts[face_mask_t]
+            dists = torch.cdist(dense_final_t.unsqueeze(0), face_v.unsqueeze(0)).squeeze(0)
+            d_obs_to_mesh, _ = dists.min(dim=1)
+            d_mesh_to_obs, _ = dists.min(dim=0)
+            # Only pull mesh points that actually have nearby observations (< 15 mm)
+            valid_m = d_mesh_to_obs < 0.015
+            loss_fit = torch.mean(torch.clamp(d_obs_to_mesh, max=0.015) ** 2)
+            if valid_m.any():
+                loss_fit = loss_fit + 0.6 * torch.mean(d_mesh_to_obs[valid_m] ** 2)
+
+            # Edge-length / Laplacian rigidity to keep mesh silky smooth without tears/spikes
+            cur_edge_diff = cur_verts[edge_u_t] - cur_verts[edge_v_t]
+            loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
+            loss_mag = torch.mean((offset * freedom) ** 2)
+
+            loss = 6.0 * loss_lm + 20.0 * loss_fit + 85.0 * loss_smooth + 1.5 * loss_mag
+            loss.backward()
+            opt2.step()
+
+        with torch.no_grad():
+            fitted_verts = (verts_stage1 + offset * freedom).cpu().numpy().astype(np.float64)
+
+        del v_tpl_t, shapedirs_t, lm_obs_t, lm_idx_t, lm_w_t, dense_t, verts_stage1, offset
+        if dev == "cuda":
+            torch.cuda.empty_cache()
+
+        return fitted_verts, s_final, r_final, t_final
+
+    def _project_multiview_uv_texture(
+        self,
+        verts_m: np.ndarray,
+        faces: np.ndarray,
+        uvs: np.ndarray,
+        orig_bgr_list: List[np.ndarray],
+        sq_metas: List[dict],
+        sq_analyses: List[FrameAnalysis],
+        extri_vggt: np.ndarray,
+        intri_vggt: np.ndarray,
+        s_align: float,
+        r_align: np.ndarray,
+        t_align: np.ndarray,
+        tex_size: int = 1024,
+    ) -> Image.Image:
+        """Rasterize UV triangles and blend HD input photos by surface visibility angle."""
+        # Compute per-vertex normals in aligned FLAME space
+        v0 = verts_m[faces[:, 0]]
+        v1 = verts_m[faces[:, 1]]
+        v2 = verts_m[faces[:, 2]]
+        fn = np.cross(v1 - v0, v2 - v0)
+        vn = np.zeros_like(verts_m, dtype=np.float64)
+        np.add.at(vn, faces[:, 0], fn)
+        np.add.at(vn, faces[:, 1], fn)
+        np.add.at(vn, faces[:, 2], fn)
+        vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-8)
+
+        # Rasterize 3D position and normal into UV map using OpenCV triangle filling + barycentric interp
+        pos_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+        nrm_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+        tri_id_map = np.full((tex_size, tex_size), -1, dtype=np.int32)
+
+        uv_px = uvs * (tex_size - 1)
+        for fi, tri in enumerate(faces):
+            p_uv = uv_px[tri].astype(np.int32)
+            # Skip wrap-around triangles crossing the back seam (u jump > 0.45)
+            if (uvs[tri, 0].max() - uvs[tri, 0].min()) > 0.45:
+                continue
+            cv2.fillConvexPoly(tri_id_map, p_uv, int(fi))
+
+        ys, xs = np.where(tri_id_map >= 0)
+        f_ids = tri_id_map[ys, xs]
+        tris_hit = faces[f_ids]
+
+        # Barycentric coordinates in UV space
+        a = uv_px[tris_hit[:, 0]]
+        b = uv_px[tris_hit[:, 1]]
+        c = uv_px[tris_hit[:, 2]]
+        p = np.stack([xs, ys], axis=1).astype(np.float64)
+
+        v0_uv = b - a
+        v1_uv = c - a
+        v2_uv = p - a
+        d00 = np.sum(v0_uv * v0_uv, axis=1)
+        d01 = np.sum(v0_uv * v1_uv, axis=1)
+        d11 = np.sum(v1_uv * v1_uv, axis=1)
+        d20 = np.sum(v2_uv * v0_uv, axis=1)
+        d21 = np.sum(v2_uv * v1_uv, axis=1)
+        denom = d00 * d11 - d01 * d01
+        denom = np.where(np.abs(denom) < 1e-8, 1e-8, denom)
+        bw1 = (d11 * d20 - d01 * d21) / denom
+        bw2 = (d00 * d21 - d01 * d20) / denom
+        bw0 = 1.0 - bw1 - bw2
+        bw0 = np.clip(bw0, 0.0, 1.0)
+        bw1 = np.clip(bw1, 0.0, 1.0)
+        bw2 = np.clip(bw2, 0.0, 1.0)
+        bsum = np.maximum(bw0 + bw1 + bw2, 1e-8)
+        bw0 /= bsum
+        bw1 /= bsum
+        bw2 /= bsum
+
+        pts_uv = (
+            bw0[:, None] * verts_m[tris_hit[:, 0]]
+            + bw1[:, None] * verts_m[tris_hit[:, 1]]
+            + bw2[:, None] * verts_m[tris_hit[:, 2]]
+        )
+        nrms_uv = (
+            bw0[:, None] * vn[tris_hit[:, 0]]
+            + bw1[:, None] * vn[tris_hit[:, 1]]
+            + bw2[:, None] * vn[tris_hit[:, 2]]
+        )
+        nrms_uv /= np.maximum(np.linalg.norm(nrms_uv, axis=1, keepdims=True), 1e-8)
+
+        # Transform FLAME aligned points back into VGGT world space for exact camera projection:
+        # P_flame = s * (R @ P_vggt) + t  =>  P_vggt = (1/s) * R.T @ (P_flame - t)
+        pts_vggt_world = ((pts_uv - t_align[None, :]) @ r_align) / s_align
+        verts_vggt_world = ((verts_m - t_align[None, :]) @ r_align) / s_align
+
+        accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
+        accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
+
+        for idx_cam, (bgr, meta, info) in enumerate(zip(orig_bgr_list, sq_metas, sq_analyses)):
+            if not info.ok or info.landmarks_2d is None:
+                continue
+
+            ext = extri_vggt[idx_cam]  # (3, 4) [R_cam | t_cam]
+            K = intri_vggt[idx_cam]    # (3, 3) on 518x518 padded image
+            R_cam = ext[:3, :3]
+            t_cam = ext[:3, 3]
+
+            # Camera center in FLAME space: C_vggt = -R_cam.T @ t_cam
+            cam_center_vggt = -R_cam.T @ t_cam
+            cam_center_flame = s_align * (r_align @ cam_center_vggt) + t_align
+
+            view_dirs = cam_center_flame[None, :] - pts_uv
+            view_dirs /= np.maximum(np.linalg.norm(view_dirs, axis=1, keepdims=True), 1e-8)
+            cos_theta = np.sum(nrms_uv * view_dirs, axis=1)
+
+            # Project UV surface points into camera
+            p_cam = (pts_vggt_world @ R_cam.T) + t_cam[None, :]
+            z_cam = p_cam[:, 2]
+            proj = p_cam @ K.T
+            u_sq = proj[:, 0] / np.maximum(z_cam, 1e-6)
+            v_sq = proj[:, 1] / np.maximum(z_cam, 1e-6)
+
+            # Map 518x518 square coords back to original HD image coords
+            u_hd = u_sq / meta["scale"] - meta["left"]
+            v_hd = v_sq / meta["scale"] - meta["top"]
+            oh, ow = bgr.shape[:2]
+
+            # Build face-oval soft mask in HD coords to reject background bleed onto cheek/jaw edges
+            lms_sq = info.landmarks_2d * meta["size"]
+            lms_hd_x = lms_sq[:, 0] / meta["scale"] - meta["left"]
+            lms_hd_y = lms_sq[:, 1] / meta["scale"] - meta["top"]
+            face_cx, face_cy = float(lms_hd_x.mean()), float(lms_hd_y.mean())
+            face_rx = max(30.0, float((lms_hd_x.max() - lms_hd_x.min()) * 0.72))
+            face_ry = max(40.0, float((lms_hd_y.max() - lms_hd_y.min()) * 0.78))
+            oval_d = ((u_hd - face_cx) / face_rx) ** 2 + ((v_hd - face_cy) / face_ry) ** 2
+
+            # Simple z-buffer occlusion test via rendered mesh vertices
+            vc = (verts_vggt_world @ R_cam.T) + t_cam[None, :]
+            vp = vc @ K.T
+            vu = np.clip(np.round(vp[:, 0] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
+            vv = np.clip(np.round(vp[:, 1] / np.maximum(vc[:, 2], 1e-6)).astype(np.int32), 0, 517)
+            depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
+            np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
+            # Dilate slightly so sparse 5023 vertices form a watertight occluder surface
+            depth_min = cv2.erode(depth_grid, np.ones((7, 7), np.uint8))
+
+            iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
+            iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
+            not_occluded = z_cam <= (depth_min[iv_sq, iu_sq] + 0.045)
+
+            valid = (
+                (cos_theta > 0.18)
+                & (z_cam > 0.05)
+                & (u_hd >= 1.0) & (u_hd < ow - 2.0)
+                & (v_hd >= 1.0) & (v_hd < oh - 2.0)
+                & (oval_d < 1.15)
+                & not_occluded
+            )
+            if not np.any(valid):
+                continue
+
+            # Bilinear sample HD BGR -> RGB
+            map_x = u_hd[valid].astype(np.float32)
+            map_y = v_hd[valid].astype(np.float32)
+            sampled_bgr = cv2.remap(
+                bgr,
+                map_x.reshape(-1, 1),
+                map_y.reshape(-1, 1),
+                interpolation=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            ).reshape(-1, 3)
+            sampled_rgb = sampled_bgr[:, ::-1].astype(np.float64)
+
+            # View angle weight + gentle frontal priority for eyes/lips/nose bridge
+            frontal_boost = 1.45 if abs(info.yaw_deg) < 18.0 else 1.0
+            w = (np.maximum(cos_theta[valid], 0.0) ** 3.2) * frontal_boost * max(0.3, 1.15 - oval_d[valid])
+            accum_rgb[valid] += sampled_rgb * w[:, None]
+            accum_w[valid] += w
+
+        # Build UV image and fill unprojected regions (back of head / hair / ears) smoothly
+        tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
+        hit = accum_w > 1e-6
+        tex[ys[hit], xs[hit]] = np.clip(accum_rgb[hit] / accum_w[hit, None], 0, 255).astype(np.uint8)
+
+        # Compute representative median skin color from central face for seamless back-of-head fill
+        center_mask = hit & (xs > int(tex_size * 0.35)) & (xs < int(tex_size * 0.65)) & (ys > int(tex_size * 0.30)) & (ys < int(tex_size * 0.70))
+        if np.any(center_mask):
+            skin_median = np.median(tex[ys[center_mask], xs[center_mask]], axis=0).astype(np.uint8)
+        else:
+            skin_median = np.array([210, 168, 142], dtype=np.uint8)
+
+        # Inpaint missing pixels inside/around face boundary, then smooth gradient for back of head
+        tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+        tex_mask[ys[hit], xs[hit]] = 255
+        # Fill tiny UV seam gaps first
+        inpaint_needed = cv2.dilate(tex_mask, np.ones((25, 25), np.uint8)) - tex_mask
+        if np.any(inpaint_needed > 0):
+            tex = cv2.inpaint(tex, inpaint_needed, 7, cv2.INPAINT_TELEA)
+            tex_mask = cv2.dilate(tex_mask, np.ones((25, 25), np.uint8))
+
+        # Back of head / top hair region gets darker natural hair/shadow tone derived from forehead/edges
+        edge_tone = np.clip(skin_median.astype(np.float32) * 0.38, 28, 95).astype(np.uint8)
+        bg = np.full_like(tex, edge_tone)
+        # Soft feather blend between observed face texture and back-of-head fill
+        alpha = cv2.GaussianBlur(tex_mask.astype(np.float32) / 255.0, (61, 61), 0)[..., None]
+        final_rgb = np.clip(tex.astype(np.float32) * alpha + bg.astype(np.float32) * (1.0 - alpha), 0, 255).astype(np.uint8)
+        return Image.fromarray(final_rgb, mode="RGB")
+
+    def reconstruct(
+        self,
+        slot_images_bgr: Dict[str, np.ndarray],
+        video_path: Optional[Path],
+        out_dir: Path,
+        job_id: str,
+    ) -> dict:
+        t_start = time.perf_counter()
+
+        # 1. QC & Optional Video Keyframe Extraction
+        t0 = time.perf_counter()
+        valid, issues, analyses = self.qc.validate_slot_images(slot_images_bgr)
+        if not valid:
+            raise ValueError("; ".join(i["message_tr"] for i in issues if i["level"] == "error"))
+
+        ordered_slots = ["front", "oblique_right", "oblique_left", "profile_right", "profile_left"]
+        orig_bgr_list: List[np.ndarray] = []
+        for s in ordered_slots:
+            if s in slot_images_bgr and slot_images_bgr[s] is not None:
+                orig_bgr_list.append(slot_images_bgr[s])
+
+        video_frames_used = 0
+        if video_path is not None and video_path.exists():
+            vframes = self.qc.extract_best_video_frames(video_path, max_frames=3)
+            for vf, _ in vframes:
+                orig_bgr_list.append(vf)
+                video_frames_used += 1
+        t_val_ms = int((time.perf_counter() - t0) * 1000)
+
+        # 2. Preprocess square images for VGGT + run MediaPipe on exact square coords
+        t1 = time.perf_counter()
+        sq_rgbs: List[np.ndarray] = []
+        sq_metas: List[dict] = []
+        sq_analyses: List[FrameAnalysis] = []
+
+        for bgr in orig_bgr_list:
+            sq_rgb, meta = pad_to_square_rgb(bgr, target_size=518)
+            sq_bgr = cv2.cvtColor(sq_rgb, cv2.COLOR_RGB2BGR)
+            sq_info = self.qc.analyze_bgr(sq_bgr)
+            sq_rgbs.append(sq_rgb)
+            sq_metas.append(meta)
+            sq_analyses.append(sq_info)
+
+        extri, intri, pts_np, conf_np = self._run_vggt(sq_rgbs)
+        src_lm, dst_idx, w_lm, dense_vggt = self._extract_face_3d_correspondences(sq_analyses, pts_np, conf_np)
+        fitted_verts_m, s_align, r_align, t_align = self._fit_flame_to_vggt(src_lm, dst_idx, w_lm, dense_vggt)
+
+        aligned_verts_m, scale_meta = align_and_scale_vertices(fitted_verts_m)
+        landmarks_3d = extract_anatomical_landmarks(aligned_verts_m)
+        t_geom_ms = int((time.perf_counter() - t1) * 1000)
+
+        # 3. Multi-view HD UV texture blending + GLB export
+        t2 = time.perf_counter()
+        tex_img = self._project_multiview_uv_texture(
+            fitted_verts_m,
+            self.flame["faces"],
+            self.uvs,
+            orig_bgr_list,
+            sq_metas,
+            sq_analyses,
+            extri,
+            intri,
+            s_align,
+            r_align,
+            t_align,
+            tex_size=1024,
+        )
+        morphs = compute_nose_morph_targets(aligned_verts_m)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        glb_path = out_dir / "head_original.glb"
+        export_head_glb(
+            glb_path,
+            aligned_verts_m,
+            self.flame["faces"],
+            self.uvs,
+            tex_img,
+            morphs,
+            tool_order=[t.id for t in NOSE_TOOLS],
+        )
+        t_tex_ms = int((time.perf_counter() - t2) * 1000)
+        t_total_ms = int((time.perf_counter() - t_start) * 1000)
+
+        warnings = [i["message_tr"] for i in issues if i["level"] == "warning"]
+
+        return {
+            "job_id": job_id,
+            "model_url": f"/api/jobs/{job_id}/head_original.glb",
+            "unit_scale_mm": scale_meta["unit_scale_mm"],
+            "head_center": [0.0, 0.0, 0.0],
+            "landmarks_3d": landmarks_3d,
+            "timings_ms": {
+                "validation": t_val_ms,
+                "geometry": t_geom_ms,
+                "texture": t_tex_ms,
+                "total": t_total_ms,
+            },
+            "video_frames_used": video_frames_used,
+            "warnings": warnings,
+        }

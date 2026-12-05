@@ -1,0 +1,184 @@
+{
+  "unit_scale_mm": 1000.0,
+  "landmarks_3d": {
+    "glabella": [
+      0.0007266730535775423,
+      0.04094310104846954,
+      0.04032904654741287
+    ],
+    "sellion": [
+      0.0006977853481657803,
+      0.03204822167754173,
+      0.04312358796596527
+    ],
+    "rhinion": [
+      0.0005795212928205729,
+      0.019382815808057785,
+      0.05300832539796829
+    ],
+    "pronasale": [
+      0.0006243214011192322,
+      -0.00018404971342533827,
+      0.065088652074337
+    ],
+    "subnasale": [
+      8.267490920843557e-05,
+      -0.011698553338646889,
+      0.05059247463941574
+    ],
+    "upper_lip": [
+      0.00018759626254905015,
+      -0.022185103967785835,
+      0.04880646988749504
+    ],
+    "alar_left": [
+      0.015258988365530968,
+      -0.0026788259856402874,
+      0.04951656982302666
+    ],
+    "alar_right": [
+      -0.01503415871411562,
+      -0.0026467659045010805,
+      0.04921451583504677
+    ],
+    "columella": [
+      0.0020644592586904764,
+      -0.008828053250908852,
+      0.056976430118083954
+    ]
+  },
+  "tools": [
+    {
+      "id": "dorsal_hump",
+      "name": "Burun Sırtı Kemeri",
+      "description": "Yandan bakınca görünen kemer azaltılır ya da artırılır",
+      "tier": "basic",
+      "ref_view": "profile_right",
+      "unit": "mm",
+      "min_val": -4.0,
+      "max_val": 2.0,
+      "step": 0.1
+    },
+    {
+      "id": "tip_projection",
+      "name": "Burun Ucu Çıkıklığı",
+      "description": "Burun ucu yüzden öne çıkar ya da geri gider",
+      "tier": "basic",
+      "ref_view": "profile_right",
+      "unit": "mm",
+      "min_val": -4.0,
+      "max_val": 4.0,
+      "step": 0.1
+    },
+    {
+      "id": "tip_rotation",
+      "name": "Burun Ucu Kalkıklığı",
+      "description": "Burun ucu yukarı kalkar ya da aşağı iner",
+      "tier": "basic",
+      "ref_view": "profile_right",
+      "unit": "derece",
+      "min_val": -15.0,
+      "max_val": 15.0,
+      "step": 0.5
+    },
+    {
+      "id": "tip_width",
+      "name": "Burun Ucu Genişliği",
+      "description": "Burun ucu incelir ya da genişler",
+      "tier": "basic",
+      "ref_view": "front",
+      "unit": "mm",
+      "min_val": -3.0,
+      "max_val": 1.0,
+      "step": 0.1
+    },
+    {
+      "id": "alar_base_width",
+      "name": "Kanat Tabanı Genişliği",
+      "description": "Burun kanatlarının yüze birleştiği genişlik",
+      "tier": "basic",
+      "ref_view": "bottom",
+      "unit": "mm",
+      "min_val": -4.0,
+      "max_val": 2.0,
+      "step": 0.1
+    },
+    {
+      "id": "dorsum_width",
+      "name": "Burun Sırtı Genişliği",
+      "description": "Önden bakışta burun sırt çizgisinin genişliği",
+      "tier": "basic",
+      "ref_view": "front",
+      "unit": "mm",
+      "min_val": -2.0,
+      "max_val": 2.0,
+      "step": 0.1
+    },
+    {
+      "id": "radix_height",
+      "name": "Burun Kökü",
+      "description": "Gözler arasındaki başlangıç noktasının yüksekliği",
+      "tier": "extra",
+      "ref_view": "profile_right",
+      "unit": "mm",
+      "min_val": -3.0,
+      "max_val": 3.0,
+      "step": 0.1
+    },
+    {
+      "id": "nose_length",
+      "name": "Burun Uzunluğu",
+      "description": "Burun kökünden ucuna olan toplam uzunluk",
+      "tier": "extra",
+      "ref_view": "profile_right",
+      "unit": "mm",
+      "min_val": -5.0,
+      "max_val": 5.0,
+      "step": 0.1
+    },
+    {
+      "id": "columella_show",
+      "name": "Delikler Arası Köprü",
+      "description": "Burun delikleri arasındaki köprünün yandan görünürlüğü",
+      "tier": "extra",
+      "ref_view": "profile_right",
+      "unit": "mm",
+      "min_val": -3.0,
+      "max_val": 3.0,
+      "step": 0.1
+    },
+    {
+      "id": "nostril_flare",
+      "name": "Kanat Açıklığı",
+      "description": "Burun deliklerinin dışa açılma ve kavisi",
+      "tier": "extra",
+      "ref_view": "bottom",
+      "unit": "mm",
+      "min_val": -2.0,
+      "max_val": 2.0,
+      "step": 0.1
+    },
+    {
+      "id": "deviation_correction",
+      "name": "Eğrilik Düzeltme",
+      "description": "Eğri burnu yüzün orta çizgisine yaklaştırır",
+      "tier": "extra",
+      "ref_view": "front",
+      "unit": "%",
+      "min_val": 0.0,
+      "max_val": 100.0,
+      "step": 1.0
+    },
+    {
+      "id": "supratip_break",
+      "name": "Uç Üstü Çukurluğu",
+      "description": "Burun ucunun hemen üstündeki hafif estetik çukurluk",
+      "tier": "extra",
+      "ref_view": "oblique_right",
+      "unit": "mm",
+      "min_val": -2.0,
+      "max_val": 2.0,
+      "step": 0.1
+    }
+  ]
+}
