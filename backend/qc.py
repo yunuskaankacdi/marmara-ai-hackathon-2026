@@ -185,6 +185,28 @@ class MediaQualityInspector:
                 elif slot in ("oblique_right", "oblique_left"):
                     if abs(analysis.yaw_deg) < 12.0:
                         issues.append(ValidationIssue(slot, "warning", f"{label} açısı neredeyse düz görünüyor (~45° çevrilmesi önerilir)."))
+                    elif abs(analysis.yaw_deg) > 78.0:
+                        issues.append(ValidationIssue(slot, "warning", f"{label} açısı çok fazla dönük görünüyor (~45° çapraz açı önerilir)."))
+                elif slot in ("profile_right", "profile_left"):
+                    if abs(analysis.yaw_deg) < 35.0:
+                        issues.append(ValidationIssue(slot, "warning", f"{label} açısı profil için yetersiz görünüyor (~90° yan profil önerilir)."))
+
+        # Cross-slot check: right and left oblique/profile slots must face opposite directions (invariant to selfie mirroring)
+        for right_slot, left_slot, pair_name in (
+            ("oblique_right", "oblique_left", "Sağ ve sol çapraz fotoğraflar"),
+            ("profile_right", "profile_left", "Sağ ve sol profil fotoğraflar"),
+        ):
+            ra = analyses.get(right_slot)
+            la = analyses.get(left_slot)
+            if ra and la and ra.ok and la.ok:
+                if abs(ra.yaw_deg) >= 12.0 and abs(la.yaw_deg) >= 12.0 and (ra.yaw_deg * la.yaw_deg > 0):
+                    issues.append(
+                        ValidationIssue(
+                            left_slot,
+                            "warning",
+                            f"{pair_name} aynı yöne bakıyor görünüyor; birinin sağa, diğerinin sola dönük olması gerekir.",
+                        )
+                    )
 
         has_error = any(i.level == "error" for i in issues)
         return (not has_error), [asdict(i) for i in issues], analyses
