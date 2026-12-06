@@ -1234,6 +1234,11 @@ class KatanReconstructor:
         tex_best * feat_lock + tex_lap * (1.0 - feat_lock), 0, 255
     ).astype(np.uint8)
 
+    # Soft highlight roll-off on skin (compress >185 so nose bridge doesn't blow out under 3D lights)
+    tex_f = tex.astype(np.float32)
+    over = np.maximum(tex_f - 185.0, 0.0)
+    tex = np.clip(tex_f - over * 0.42, 0, 255).astype(np.uint8)
+
     center_mask = (
         hit
         & (xs > int(tex_size * 0.35))

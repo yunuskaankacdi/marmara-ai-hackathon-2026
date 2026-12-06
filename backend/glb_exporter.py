@@ -198,7 +198,7 @@ def export_head_glb(
       "pbrMetallicRoughness": {
           "baseColorTexture": {"index": 0},
           "metallicFactor": 0.0,
-          "roughnessFactor": 0.72,
+          "roughnessFactor": 0.94,
       },
   }]
   textures = [{"sampler": 0, "source": 0}]

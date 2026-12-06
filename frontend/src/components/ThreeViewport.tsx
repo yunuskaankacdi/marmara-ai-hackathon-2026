@@ -56,8 +56,8 @@ function addClinicalLights(scene: THREE.Scene): void {
   const hemi = new THREE.HemisphereLight(0xfffaf5, 0xc8d0dc, 0.28);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8f0, 0.84);
-  keyLight.position.set(1.3, 1.5, 2.2);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 0.76);
+  keyLight.position.set(2.2, 1.8, 1.1);
   scene.add(keyLight);
 
   const fillLight = new THREE.DirectionalLight(0xf3f7fc, 0.24);
@@ -171,7 +171,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.82;
+    renderer.toneMappingExposure = 0.78;
     renderer.autoClear = false;
     renderer.domElement.className = 'three-canvas';
     container.appendChild(renderer.domElement);
