@@ -84,6 +84,7 @@ def export_head_glb(
     texture_img: Image.Image,
     morph_targets: Dict[str, np.ndarray],
     tool_order: List[str] | None = None,
+    hair_mesh: dict | None = None,
 ) -> Path:
   """Write a glTF 2.0 binary (.glb) with embedded PNG texture and named morph targets."""
   verts = np.asarray(vertices, dtype=np.float32)
@@ -174,41 +175,118 @@ def export_head_glb(
   # Embedded PNG image
   img_bv = add_chunk(png_bytes)
 
+  # Optional standalone Hair node (Stage 3)
+  nodes = [{"mesh": 0, "name": "KatanHead"}]
+  meshes = [{
+      "name": "KatanHeadMesh",
+      "weights": [0.0] * len(order),
+      "extras": {"targetNames": order},
+      "primitives": [{
+          "attributes": {
+              "POSITION": pos_acc,
+              "NORMAL": nrm_acc,
+              "TEXCOORD_0": uv_acc,
+          },
+          "indices": idx_acc,
+          "material": 0,
+          "targets": targets_json,
+      }],
+  }]
+  materials = [{
+      "name": "SkinMaterial",
+      "doubleSided": False,
+      "pbrMetallicRoughness": {
+          "baseColorTexture": {"index": 0},
+          "metallicFactor": 0.0,
+          "roughnessFactor": 0.72,
+      },
+  }]
+  textures = [{"sampler": 0, "source": 0}]
+  images = [{"bufferView": img_bv, "mimeType": "image/png"}]
+
+  if hair_mesh is not None:
+    h_verts = np.asarray(hair_mesh["vertices"], dtype=np.float32)
+    h_tris = np.asarray(hair_mesh["faces"], dtype=np.uint32).reshape(-1)
+    h_uv = np.asarray(hair_mesh["uvs"], dtype=np.float32)
+    h_nrm = _compute_vertex_normals(h_verts, np.asarray(hair_mesh["faces"], dtype=np.int32))
+    h_png = io.BytesIO()
+    hair_mesh["texture_img"].save(h_png, format="PNG")
+    h_img_bv = add_chunk(h_png.getvalue())
+
+    h_idx_bv = add_chunk(h_tris.tobytes(), target=34963)
+    h_idx_acc = len(accessors)
+    accessors.append({
+        "bufferView": h_idx_bv,
+        "componentType": 5125,
+        "count": int(h_tris.size),
+        "type": "SCALAR",
+        "min": [int(h_tris.min())],
+        "max": [int(h_tris.max())],
+    })
+    h_pos_bv = add_chunk(h_verts.tobytes(), target=34962)
+    h_pos_acc = len(accessors)
+    accessors.append({
+        "bufferView": h_pos_bv,
+        "componentType": 5126,
+        "count": int(len(h_verts)),
+        "type": "VEC3",
+        "min": h_verts.min(axis=0).tolist(),
+        "max": h_verts.max(axis=0).tolist(),
+    })
+    h_nrm_bv = add_chunk(h_nrm.tobytes(), target=34962)
+    h_nrm_acc = len(accessors)
+    accessors.append({
+        "bufferView": h_nrm_bv,
+        "componentType": 5126,
+        "count": int(len(h_nrm)),
+        "type": "VEC3",
+    })
+    h_uv_bv = add_chunk(h_uv.tobytes(), target=34962)
+    h_uv_acc = len(accessors)
+    accessors.append({
+        "bufferView": h_uv_bv,
+        "componentType": 5126,
+        "count": int(len(h_uv)),
+        "type": "VEC2",
+    })
+    nodes.append({"mesh": 1, "name": "KatanHair"})
+    meshes.append({
+        "name": "KatanHairMesh",
+        "primitives": [{
+            "attributes": {
+                "POSITION": h_pos_acc,
+                "NORMAL": h_nrm_acc,
+                "TEXCOORD_0": h_uv_acc,
+            },
+            "indices": h_idx_acc,
+            "material": 1,
+        }],
+    })
+    materials.append({
+        "name": "HairMaterial",
+        "doubleSided": True,
+        "pbrMetallicRoughness": {
+            "baseColorTexture": {"index": 1},
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.88,
+        },
+    })
+    textures.append({"sampler": 0, "source": 1})
+    images.append({"bufferView": h_img_bv, "mimeType": "image/png"})
+
   bin_blob = b"".join(bin_chunks)
   gltf = {
       "asset": {"version": "2.0", "generator": "Katan 3D Nose Simulator"},
       "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"mesh": 0, "name": "KatanHead"}],
-      "meshes": [{
-          "name": "KatanHeadMesh",
-          "weights": [0.0] * len(order),
-          "extras": {"targetNames": order},
-          "primitives": [{
-              "attributes": {
-                  "POSITION": pos_acc,
-                  "NORMAL": nrm_acc,
-                  "TEXCOORD_0": uv_acc,
-              },
-              "indices": idx_acc,
-              "material": 0,
-              "targets": targets_json,
-          }],
-      }],
-      "materials": [{
-          "name": "SkinMaterial",
-          "doubleSided": False,
-          "pbrMetallicRoughness": {
-              "baseColorTexture": {"index": 0},
-              "metallicFactor": 0.0,
-              "roughnessFactor": 0.72,
-          },
-      }],
-      "textures": [{"sampler": 0, "source": 0}],
+      "scenes": [{"nodes": list(range(len(nodes)))}],
+      "nodes": nodes,
+      "meshes": meshes,
+      "materials": materials,
+      "textures": textures,
       "samplers": [
           {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
       ],
-      "images": [{"bufferView": img_bv, "mimeType": "image/png"}],
+      "images": images,
       "accessors": accessors,
       "bufferViews": buffer_views,
       "buffers": [{"byteLength": len(bin_blob)}],

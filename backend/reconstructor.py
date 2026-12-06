@@ -1547,6 +1547,9 @@ class KatanReconstructor:
         slot_names=used_slot_names,
     )
     morphs = compute_nose_morph_targets(aligned_verts_m)
+    from backend.hair_builder import build_hair_shell_mesh
+
+    hair_mesh = build_hair_shell_mesh(aligned_verts_m, self.flame["faces"], tex_img)
     out_dir.mkdir(parents=True, exist_ok=True)
     glb_path = out_dir / "head_original.glb"
     export_head_glb(
@@ -1557,6 +1560,7 @@ class KatanReconstructor:
         tex_img,
         morphs,
         tool_order=[t.id for t in NOSE_TOOLS],
+        hair_mesh=hair_mesh,
     )
     t_tex_ms = int((time.perf_counter() - t2) * 1000)
     t_total_ms = int((time.perf_counter() - t_start) * 1000)
