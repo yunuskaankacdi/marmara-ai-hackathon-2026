@@ -1322,8 +1322,8 @@ class KatanReconstructor:
         dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
         cos_ang = np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)
         ang_deg = np.degrees(np.arccos(cos_ang))
-        # Real human iris subtends ~14 deg; fade 14..20 deg to clean sclera so upper lashes never bleed
-        scl_w = np.clip((ang_deg - 14.0) / 6.0, 0.0, 1.0)
+        # Real human iris subtends ~25 deg; fade 24..30 deg to clean sclera
+        scl_w = np.clip((ang_deg - 24.0) / 6.0, 0.0, 1.0)
         scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
         epx[side_cond] = epx[side_cond] * (1.0 - scl_w) + sclera_nat[None, :] * scl_w
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)

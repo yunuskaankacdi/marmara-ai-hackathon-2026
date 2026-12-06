@@ -613,9 +613,9 @@ def fit_geometry_v2(
                 if ang_deg > 10.0:
                     print(f"[pipeline_v2] Eye {side_name} alignment skipped (rot={ang_deg:.2f}deg > 10deg)")
                     continue
-                if shift_m > 0.0035:
-                    d_world = d_world * (0.0035 / shift_m)
-                    shift_m = 0.0035
+                if shift_m > 0.0014:
+                    d_world = d_world * (0.0014 / shift_m)
+                    shift_m = 0.0014
 
                 if sin_a > 1e-6:
                     k = rot_axis / sin_a
@@ -624,6 +624,10 @@ def fit_geometry_v2(
                     ev_new = ((ev - ctr) @ R_gaze.T) + ctr + d_world
                 else:
                     ev_new = ev + d_world
+
+                # Scale eyeball 1.14x around its center so it fills upper/lower/lateral lid opening with zero gap
+                ctr_sc = ev_new.mean(axis=0)
+                ev_new = ctr_sc + (ev_new - ctr_sc) * 1.14
 
                 # Eyelid penetration check: ensure front eyelid skin doesn't get closer by > 2.2mm or < 4.5mm
                 ctr_new = ev_new.mean(axis=0)
