@@ -1409,10 +1409,10 @@ class KatanReconstructor:
     y3d_map = cv2.GaussianBlur(y3d_map, (25, 25), 0)
     z3d_map = cv2.GaussianBlur(z3d_map, (25, 25), 0)
 
-    # Low-frequency neck gradient (-5% to -8% brightness downward) with 20-30 px jawline feather
-    neck_depth = np.clip((-0.030 - y3d_map) / 0.065, 0.0, 1.0)[..., None]
+    # Low-frequency neck gradient (-5% to -8% brightness downward) starting BELOW chin/jawline (-0.062)
+    neck_depth = np.clip((-0.064 - y3d_map) / 0.055, 0.0, 1.0)[..., None]
     neck_grad = neck_base_tone[None, None, :] * (0.95 - 0.03 * neck_depth)
-    neck_feather = np.clip((-0.028 - y3d_map) / 0.024, 0.0, 1.0)[..., None]
+    neck_feather = np.clip((-0.062 - y3d_map) / 0.024, 0.0, 1.0)[..., None]
 
     top_hair = np.clip((y3d_map - 0.042) / 0.038, 0.0, 1.0)
     back_hair = np.clip((-z3d_map - 0.015) / 0.040, 0.0, 1.0) * np.clip(
