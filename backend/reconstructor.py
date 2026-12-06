@@ -1081,6 +1081,7 @@ class KatanReconstructor:
       )
       eyeball_valid = (
           is_eyeball_tri
+          & (ref_rgb_full is None)
           & is_frontal
           & (idx_cam < still_cutoff)
           & (cos_theta > 0.08)
@@ -1186,6 +1187,12 @@ class KatanReconstructor:
           and ref_is_frontal
           and (ref_valid_mask is not None)
       ):
+        eye_strict = (
+            (d_eye_l[valid] < 0.98)
+            | (d_eye_r[valid] < 0.98)
+            | is_eyeball_tri[valid]
+        ) & ref_valid_mask[valid]
+        w[eye_strict] = 0.0
         w *= (
             1.0
             - 0.99
