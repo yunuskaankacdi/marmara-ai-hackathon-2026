@@ -544,6 +544,18 @@ def fit_geometry_v2(
                     f"rel_diff={rel_diff:.4f} scale={alar_x_scale:.4f}"
                 )
 
+    # Recess exact FLAME nostril-cap vertices (+2.5mm into nose) so caps become true dark cavities
+    nostril_cap_ids = np.array([
+        485, 486, 487, 488, 758, 759, 766, 767, 1808, 3807, 3808,
+        1627, 1628, 1629, 1630, 2232, 2233, 2240, 2241, 2911, 3585, 3586,
+    ], dtype=np.int64)
+    recessed = fitted_verts.copy()
+    recessed[nostril_cap_ids, 1] += 0.0025
+    ok_rec, _, stats_rec = validate_mesh_integrity(recessed, stage1_np, flame["faces"], edge_u, edge_v)
+    if ok_rec:
+        fitted_verts = recessed
+        mesh_stats = stats_rec
+
     # Rigid eyeball alignment & gaze rotation (ONLY vertices >= 3931; skin/eyelids untouched)
     if len(fitted_verts) > 3931 and frontal_cands:
         best_f = min(frontal_cands, key=lambda c: abs(float(c["yaw_deg"])))
