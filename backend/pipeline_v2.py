@@ -544,6 +544,84 @@ def fit_geometry_v2(
                     f"rel_diff={rel_diff:.4f} scale={alar_x_scale:.4f}"
                 )
 
+    # Rigid eyeball alignment & gaze rotation (ONLY vertices >= 3931; skin/eyelids untouched)
+    if len(fitted_verts) > 3931 and frontal_cands:
+        best_f = min(frontal_cands, key=lambda c: abs(float(c["yaw_deg"])))
+        Lf = best_f["lms_hd"]
+        if len(Lf) > 473:
+            ci_f = next(k for k, cc in enumerate(cam_data) if cc is best_f)
+            Rf = _rodrigues_torch(cam_rvecs[ci_f].detach()).cpu().numpy().astype(np.float64)
+            tf = cam_tvecs[ci_f].detach().cpu().numpy().astype(np.float64)
+            fc = best_f["f_base"] * f_mult_val
+            Kf = np.array([[fc, 0.0, best_f["ow"] * 0.5], [0.0, fc, best_f["oh"] * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+            eye_all = np.arange(3931, len(fitted_verts))
+            skin_pts = fitted_verts[:3931]
+            eye_shifts = {}
+            for side_name, side_mask in (("L", fitted_verts[eye_all, 0] > 0), ("R", fitted_verts[eye_all, 0] < 0)):
+                e_idx = eye_all[side_mask]
+                if len(e_idx) < 10:
+                    continue
+                ev = fitted_verts[e_idx].copy()
+                ctr = ev.mean(axis=0)
+                pole = ev[int(np.argmax(ev[:, 2]))]
+                pc_p = (pole @ Rf.T) + tf
+                uv_p = (pc_p @ Kf.T)[:2] / max(pc_p[2], 1e-6)
+                iris_a, iris_b = Lf[468, :2], Lf[473, :2]
+                pc_a = np.linalg.norm(uv_p - iris_a)
+                pc_b = np.linalg.norm(uv_p - iris_b)
+                target_iris = iris_a if pc_a <= pc_b else iris_b
+                err_before = float(min(pc_a, pc_b))
+                eye_w_px = float(np.linalg.norm(Lf[33, :2] - Lf[133, :2]) if side_name == "R" else np.linalg.norm(Lf[362, :2] - Lf[263, :2]))
+                du, dv = float(target_iris[0] - uv_p[0]), float(target_iris[1] - uv_p[1])
+                d_cam = np.array([du * pc_p[2] / fc, dv * pc_p[2] / fc, 0.0], dtype=np.float64)
+                d_world = Rf.T @ d_cam
+                shift_m = float(np.linalg.norm(d_world))
+
+                # Gaze rotation toward camera optical axis (-Z in cam -> Rf.T @ [0,0,-1], forward is Rf.T @ [0,0,-1] or toward cam)
+                gaze_cur = (pole - ctr) / max(np.linalg.norm(pole - ctr), 1e-8)
+                gaze_tgt = (-Rf[2, :]) / max(np.linalg.norm(Rf[2, :]), 1e-8)
+                if np.dot(gaze_cur, gaze_tgt) < 0:
+                    gaze_tgt = -gaze_tgt
+                rot_axis = np.cross(gaze_cur, gaze_tgt)
+                sin_a = float(np.linalg.norm(rot_axis))
+                cos_a = float(np.clip(np.dot(gaze_cur, gaze_tgt), -1.0, 1.0))
+                ang_deg = float(np.degrees(np.arctan2(sin_a, cos_a)))
+
+                if shift_m > 0.003 or ang_deg > 10.0:
+                    print(f"[pipeline_v2] Eye {side_name} alignment skipped (limit exceeded: shift={shift_m*1000:.2f}mm, ang={ang_deg:.2f}deg)")
+                    continue
+
+                if sin_a > 1e-6:
+                    k = rot_axis / sin_a
+                    K_mat = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]], dtype=np.float64)
+                    R_gaze = np.eye(3) + sin_a * K_mat + (1.0 - cos_a) * (K_mat @ K_mat)
+                    ev_new = ((ev - ctr) @ R_gaze.T) + ctr + d_world
+                else:
+                    ev_new = ev + d_world
+
+                # Eyelid penetration check: ensure nearby skin vertices (>= z_ctr) stay outside eyeball radius
+                ctr_new = ev_new.mean(axis=0)
+                r_eye = float(np.max(np.linalg.norm(ev_new - ctr_new, axis=1)))
+                near_skin = skin_pts[(np.linalg.norm(skin_pts - ctr_new, axis=1) < 0.025) & (skin_pts[:, 2] > ctr_new[2])]
+                if len(near_skin) > 0 and float(np.min(np.linalg.norm(near_skin - ctr_new, axis=1))) < (r_eye - 0.0005):
+                    print(f"[pipeline_v2] Eye {side_name} translation reverted (eyelid penetration detected)")
+                    continue
+
+                fitted_verts[e_idx] = ev_new
+                pole_new = ev_new[int(np.argmax(ev_new[:, 2]))]
+                pc_pn = (pole_new @ Rf.T) + tf
+                uv_pn = (pc_pn @ Kf.T)[:2] / max(pc_pn[2], 1e-6)
+                err_after = float(np.linalg.norm(uv_pn - target_iris))
+                eye_shifts[side_name] = d_world
+                print(
+                    f"[pipeline_v2] Eye {side_name}: iris_err={err_before:.2f}->{err_after:.2f}px "
+                    f"(ratio={err_before/max(eye_w_px,1.0):.3f}->{err_after/max(eye_w_px,1.0):.3f}), "
+                    f"shift={shift_m*1000:.2f}mm, rot={ang_deg:.2f}deg"
+                )
+            if "L" in eye_shifts and "R" in eye_shifts:
+                sym_diff = float(np.linalg.norm(eye_shifts["L"] - eye_shifts["R"] * np.array([-1.0, 1.0, 1.0])))
+                print(f"[pipeline_v2] Eye L/R shift symmetry diff={sym_diff*1000:.2f}mm")
+
     # Package optimized camera poses and per-view reprojection metrics
     cam_poses_out: List[dict] = []
     reproj_errs: List[float] = []
