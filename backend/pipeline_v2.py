@@ -491,11 +491,24 @@ def fit_geometry_v2(
         stage1_np = verts_stage1.cpu().numpy().astype(np.float64)
         stage2_np = (verts_stage1 + offset_nose * nose_freedom_t).cpu().numpy().astype(np.float64)
 
-    # 3) Measure frontal alar/cheek width ratio (MediaPipe 129,358 / 234,454) and narrow X <= 8% if diff >= 4%
+    # 3) Measure frontal alar/cheek width ratio (MediaPipe 129,358 / 234,454) & lower-nose/bridge ratio
     alar_ratio_obs = None
     alar_ratio_model = None
+    lower_bridge_ratio = None
     alar_x_scale = 1.0
     nose_freedom_np = nose_freedom_t.detach().cpu().numpy().reshape(-1)
+    nose_mask_bool = nose_freedom_np > 0.35
+    if np.any(nose_mask_bool):
+        ny_vals = stage2_np[nose_mask_bool, 1]
+        y_mid = float(np.median(ny_vals))
+        lower_m = nose_mask_bool & (stage2_np[:, 1] <= y_mid)
+        upper_m = nose_mask_bool & (stage2_np[:, 1] > y_mid)
+        if np.any(lower_m) and np.any(upper_m):
+            w_lower = float(np.max(stage2_np[lower_m, 0]) - np.min(stage2_np[lower_m, 0]))
+            w_bridge = float(np.max(stage2_np[upper_m, 0]) - np.min(stage2_np[upper_m, 0]))
+            if w_bridge > 1e-4:
+                lower_bridge_ratio = w_lower / w_bridge
+
     for c in cam_data:
         if c.get("obs_2d_t") is not None and c.get("mp_pts") is not None and abs(float(c.get("yaw_deg", 99.0))) < 18.0:
             mp_pts = c["mp_pts"]
@@ -504,16 +517,29 @@ def fit_geometry_v2(
                 w_cheek_obs = float(np.linalg.norm(mp_pts[234, :2] - mp_pts[454, :2]))
                 if w_cheek_obs > 1e-3 and w_alar_obs > 1e-3:
                     alar_ratio_obs = w_alar_obs / w_cheek_obs
-                    # Model frontal width ratio from 3D X span of nose_mask vs cheek span
-                    nose_x = stage2_np[nose_freedom_np > 0.35, 0]
+                    nose_x = stage2_np[nose_mask_bool, 0]
                     w_alar_mod = float(np.max(nose_x) - np.min(nose_x)) if len(nose_x) > 0 else 0.0
                     w_cheek_mod = float(np.max(stage2_np[:, 0]) - np.min(stage2_np[:, 0]))
                     if w_cheek_mod > 1e-4 and w_alar_mod > 1e-4:
                         alar_ratio_model = w_alar_mod / w_cheek_mod
                         rel_diff = (alar_ratio_model - alar_ratio_obs) / alar_ratio_obs
                         if rel_diff >= 0.04:
-                            alar_x_scale = float(np.clip(1.0 - min(rel_diff, 0.08), 0.92, 1.0))
-                            stage2_np[:, 0] *= (1.0 - nose_freedom_np * (1.0 - alar_x_scale))
+                            alar_x_scale = float(np.clip(1.0 - min(rel_diff, 0.10), 0.90, 1.0))
+                            # Apply X narrowing ONLY on lower nose (subnasale to tip/alar), smoothstep falloff
+                            y_lo = float(np.min(stage2_np[nose_mask_bool, 1]))
+                            y_hi = float(np.percentile(stage2_np[nose_mask_bool, 1], 55))
+                            t_y = np.clip((y_hi - stage2_np[:, 1]) / max(y_hi - y_lo, 1e-4), 0.0, 1.0)
+                            lower_w = t_y * t_y * (3.0 - 2.0 * t_y)
+                            stage2_np[:, 0] *= (1.0 - nose_freedom_np * lower_w * (1.0 - alar_x_scale))
+                            logger.info(
+                                "Alar gate PASSED (rel_diff=%.3f >= 0.04): obs=%.4f mod=%.4f lower/bridge=%.3f scale=%.4f",
+                                rel_diff, alar_ratio_obs, alar_ratio_model, lower_bridge_ratio or 0.0, alar_x_scale,
+                            )
+                        else:
+                            logger.info(
+                                "Alar gate SKIPPED (rel_diff=%.3f < 0.04): obs=%.4f mod=%.4f lower/bridge=%.3f",
+                                rel_diff, alar_ratio_obs, alar_ratio_model, lower_bridge_ratio or 0.0,
+                            )
             break
 
     # Mandatory mesh safety check (fallback to Stage-1 fitted identity, NEVER to mean template)
@@ -575,6 +601,7 @@ def fit_geometry_v2(
         "safety_reason": reason,
         "alar_cheek_ratio_obs": round(alar_ratio_obs, 4) if alar_ratio_obs is not None else None,
         "alar_cheek_ratio_model": round(alar_ratio_model, 4) if alar_ratio_model is not None else None,
+        "lower_nose_bridge_ratio": round(lower_bridge_ratio, 4) if lower_bridge_ratio is not None else None,
         "alar_x_scale": round(alar_x_scale, 4),
         "mesh_stats": mesh_stats,
     }

@@ -1246,12 +1246,23 @@ class KatanReconstructor:
     else:
       skin_median = np.array([210, 168, 142], dtype=np.uint8)
 
-    # Dark low-saturation neutral tone strictly inside nostril cavity (n_y < -0.50), 3-5 px feather
-    nostril_cav = (d_nostril < 0.35) & (nrms_uv[:, 1] < -0.50) & (d_mouth > 0.90)
+    # Symmetric nostril cavity mask via |x| (keeps columella skin-toned, closes small gaps)
+    x_sym = np.abs(pts_uv[:, 0] - nostril_ctr[0])
+    d_hole_sym = np.sqrt(
+        ((x_sym - 0.0085) / 0.0042) ** 2
+        + ((pts_uv[:, 1] - (nostril_ctr[1] - 0.002)) / 0.0038) ** 2
+        + ((pts_uv[:, 2] - (nostril_ctr[2] - 0.003)) / 0.0055) ** 2
+    )
+    nostril_cav = (d_hole_sym < 1.0) & (x_sym > 0.0035) & (nrms_uv[:, 1] < -0.20) & (d_mouth > 0.90)
     if np.any(nostril_cav):
-      cav_mask = np.zeros((tex_size, tex_size), dtype=np.float32)
-      cav_mask[ys[nostril_cav], xs[nostril_cav]] = 1.0
-      cav_feather = cv2.GaussianBlur(cav_mask, (5, 5), 0)[:, :, None]
+      cav_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+      cav_mask[ys[nostril_cav], xs[nostril_cav]] = 255
+      cav_mask = cv2.morphologyEx(cav_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+      l_area = int(np.sum((cav_mask > 0) & (xs_grid < tex_size * 0.5))) if "xs_grid" in locals() else int(np.sum(nostril_cav & (pts_uv[:, 0] < nostril_ctr[0])))
+      r_area = int(np.sum(nostril_cav & (pts_uv[:, 0] >= nostril_ctr[0])))
+      area_diff_pct = (abs(l_area - r_area) / max(l_area, r_area, 1)) * 100.0
+      logger.info("Nostril cavity mask area L=%d R=%d diff=%.1f%%", l_area, r_area, area_diff_pct)
+      cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (5, 5), 0))[:, :, None]
       cav_tone = np.array([38.0, 30.0, 28.0], dtype=np.float32)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
