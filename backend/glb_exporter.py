@@ -27,6 +27,61 @@ def _compute_vertex_normals(
   return (vn / np.maximum(lens, 1e-8)).astype(np.float32)
 
 
+def _filter_eyelid_occlusion_faces(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    uvs: np.ndarray,
+    texture_img: Image.Image,
+) -> np.ndarray:
+  """Remove inter-eyelid skin membrane triangles occluding the front eyeball surface."""
+  if len(verts) < 5023 or len(faces) == 0:
+    return faces
+
+  eye_verts = verts[3931:]
+  left_eye = eye_verts[eye_verts[:, 0] > 0.0]
+  right_eye = eye_verts[eye_verts[:, 0] < 0.0]
+  if len(left_eye) < 20 or len(right_eye) < 20:
+    return faces
+
+  skin_tri = np.all(faces < 3931, axis=1)
+  tri_centers = verts[faces].mean(axis=1)
+
+  # Sample UV texture at triangle centers to catch bright white eye-membrane triangles
+  tex_arr = np.asarray(texture_img.convert("RGB"), dtype=np.float32)
+  th, tw = tex_arr.shape[:2]
+  uv_centers = uvs[faces].mean(axis=1)
+  px = np.clip(np.round(uv_centers[:, 0] * (tw - 1)).astype(np.int32), 0, tw - 1)
+  py = np.clip(np.round(uv_centers[:, 1] * (th - 1)).astype(np.int32), 0, th - 1)
+  tri_rgb = tex_arr[py, px]
+  is_white_membrane = (tri_rgb.min(axis=1) > 185.0) & (
+      (tri_rgb.max(axis=1) - tri_rgb.min(axis=1)) < 32.0
+  )
+
+  occluding = np.zeros(len(faces), dtype=bool)
+  for eye_pts in (left_eye, right_eye):
+    center = eye_pts.mean(axis=0)
+    radius = float(np.median(np.linalg.norm(eye_pts - center[None, :], axis=1)))
+    if radius <= 1e-6:
+      continue
+    rel = tri_centers - center[None, :]
+    dist = np.linalg.norm(rel, axis=1)
+    in_eye_opening = (
+        skin_tri
+        & (rel[:, 2] > radius * 0.25)
+        & (np.abs(rel[:, 0]) < radius * 0.95)
+        & (np.abs(rel[:, 1]) < radius * 0.64)
+    )
+    occluding |= in_eye_opening & (
+        (dist < radius * 1.04) | ((dist < radius * 1.25) & is_white_membrane)
+    )
+
+  removed = int(np.sum(occluding))
+  print(f"[glb_exporter] Removed {removed} occluding eye-membrane triangles.")
+  if removed == 0:
+    return faces
+  return faces[~occluding]
+
+
 def make_placeholder_skin_texture(size: int = 1024) -> Image.Image:
   """Create a clean representative skin texture for frontend sample/testing."""
   img = Image.new("RGB", (size, size), (218, 174, 148))
@@ -88,9 +143,11 @@ def export_head_glb(
 ) -> Path:
   """Write a glTF 2.0 binary (.glb) with embedded PNG texture and named morph targets."""
   verts = np.asarray(vertices, dtype=np.float32)
-  tris = np.asarray(faces, dtype=np.uint32).reshape(-1)
+  faces_np = np.asarray(faces, dtype=np.int32)
   uv = np.asarray(uvs, dtype=np.float32)
-  normals = _compute_vertex_normals(verts, np.asarray(faces, dtype=np.int32))
+  normals = _compute_vertex_normals(verts, faces_np)
+  render_faces = _filter_eyelid_occlusion_faces(verts, faces_np, uv, texture_img)
+  tris = np.asarray(render_faces, dtype=np.uint32).reshape(-1)
 
   order = tool_order or list(morph_targets.keys())
 
