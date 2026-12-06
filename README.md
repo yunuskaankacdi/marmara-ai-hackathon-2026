@@ -1,6 +1,6 @@
 # Katan — Fotoğraftan 3D Burun Simülasyonu
 
-Marmara Bölgesi Yapay Zekâ Hackathonu (5–6 Aralık 2026) kapsamında **Katan** ekibi (Yunus Kaan Kaçdı, Mehmet, Ata, Ertuğrul) tarafından geliştirilen, telefonla çekilmiş fotoğraflardan (ve isteğe bağlı kısa videodan) kişiye özgü dokulu 3D kafa üreten ve milimetrik burun estetiği simülasyonu sunan web uygulaması.
+Marmara Bölgesi Yapay Zekâ Hackathonu (5–6 Aralık 2026) kapsamında **Katan** ekibi (**Yunus Kaan Kaçdı, Ata Baki Sütlü, Mehmethan Duysak, Ertuğrul Yücebudak**) tarafından geliştirilen, telefonla çekilmiş fotoğraflardan (ve isteğe bağlı kısa videodan) kişiye özgü dokulu 3D kafa üreten ve milimetrik burun estetiği simülasyonu sunan web uygulaması.
 
 ---
 
@@ -15,10 +15,11 @@ Marmara Bölgesi Yapay Zekâ Hackathonu (5–6 Aralık 2026) kapsamında **Katan
    - VGGT nokta bulutu Umeyama dönüşümüyle FLAME metre koordinatlarına hizalanır.
    - Aşama 1: Global FLAME şekil ($\beta$) parametreleri optimize edilir.
    - Aşama 2: Burun kemeri, ucu, kanatları ve yüz yüzeyi Laplacian düzgünlük kısıtıyla kişiye özgü olarak ince ayarlanır (ortalama burun şablonuna düşülmez).
-4. **Çok Açılı HD Ten Dokusu (`Multi-View UV Projection`)**
-   - Orijinal yüksek çözünürlüklü fotoğraflar yüzey normali görünürlük ağırlığı ve Z-buffer örtüşme kontrolüyle silindirik yüz UV haritasına dikişsiz harmanlanır.
+4. **Çok Açılı HD Ten Dokusu & Prosedürel RBF (`2048x2048` Multi-View + 4-Bantlı Laplacian)**
+   - Orijinal yüksek çözünürlüklü fotoğraflar yüzey normali görünürlük ağırlığı, `7x7` Z-buffer örtüşme kontrolü, Prosedürel RBF uzamsal yumuşatma ve 4-bantlı Laplacian piramit harmanlamasıyla `2048x2048` UV haritasına aktarılır.
+   - Bağımsız saç kabuğu (`KatanHair`) ve boyun tabanı (`NeckCap`) düğümleriyle 5023 yüz topolojisi bozulmadan temiz 3D sunum sağlanır.
 5. **3D Stüdyo & Milimetrik Araçlar (`frontend/` — Three.js + React)**
-   - `6 temel` + `6 ek` burun aracı (`mm`, `derece`, `%`), araca göre otomatik kamera açısı geçişi, `6 standart görünüm`, `Yan Yana` ve `Perde` karşılaştırma, canlı anatomik ölçüm çizgileri, `mm` fark ısı haritası, `GLB + JSON` dışa aktarma ve `6 görünüm PNG/PDF pafta`.
+   - `6 temel` + `6 ek` burun aracı (`mm`, `derece`, `%`), araca göre otomatik kamera açısı geçişi, **Dudak / Perialar gerginlik paneli**, `6 standart görünüm`, `Yan Yana` ve `Perde` karşılaştırma, canlı anatomik ölçüm çizgileri, `mm` fark ısı haritası, `GLB + JSON` dışa aktarma ve `6 görünüm PNG / PDF Pafta`.
 
 ---
 
