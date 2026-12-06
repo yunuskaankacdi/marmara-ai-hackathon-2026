@@ -274,6 +274,81 @@ def export_head_glb(
     textures.append({"sampler": 0, "source": 1})
     images.append({"bufferView": h_img_bv, "mimeType": "image/png"})
 
+  # Close open bottom neck hole with a standalone NeckCap node (preserves 5023 face topology)
+  from collections import Counter
+  edge_cnt = Counter()
+  f_int = np.asarray(faces, dtype=np.int32)
+  for tri in f_int:
+    for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
+      edge_cnt[(min(int(a), int(b)), max(int(a), int(b)))] += 1
+  neck_edges = [
+      (a, b) for (a, b), c in edge_cnt.items()
+      if c == 1 and verts[a, 1] < -0.10 and verts[b, 1] < -0.10
+  ]
+  if len(neck_edges) >= 3:
+    neck_v_ids = sorted({v_i for e in neck_edges for v_i in e})
+    id_map = {v_i: idx for idx, v_i in enumerate(neck_v_ids)}
+    cap_pts = [verts[v_i] for v_i in neck_v_ids]
+    cap_ctr = np.mean(np.asarray(cap_pts, dtype=np.float32), axis=0)
+    ctr_idx = len(cap_pts)
+    cap_pts.append(cap_ctr)
+    cap_verts = np.asarray(cap_pts, dtype=np.float32)
+    cap_tris = []
+    for a, b in neck_edges:
+      pa, pb = verts[a], verts[b]
+      # Orient triangle normal downward (-Y)
+      if np.cross(pa - cap_ctr, pb - cap_ctr)[1] < 0:
+        cap_tris.append([ctr_idx, id_map[a], id_map[b]])
+      else:
+        cap_tris.append([ctr_idx, id_map[b], id_map[a]])
+    cap_idx = np.asarray(cap_tris, dtype=np.uint32).reshape(-1)
+    cap_nrm = np.tile(np.array([[0.0, -1.0, 0.0]], dtype=np.float32), (len(cap_verts), 1))
+
+    c_pos_bv = add_chunk(cap_verts.tobytes(), target=34962)
+    c_pos_acc = len(accessors)
+    accessors.append({
+        "bufferView": c_pos_bv,
+        "componentType": 5126,
+        "count": int(len(cap_verts)),
+        "type": "VEC3",
+    })
+    c_nrm_bv = add_chunk(cap_nrm.tobytes(), target=34962)
+    c_nrm_acc = len(accessors)
+    accessors.append({
+        "bufferView": c_nrm_bv,
+        "componentType": 5126,
+        "count": int(len(cap_nrm)),
+        "type": "VEC3",
+    })
+    c_idx_bv = add_chunk(cap_idx.tobytes(), target=34963)
+    c_idx_acc = len(accessors)
+    accessors.append({
+        "bufferView": c_idx_bv,
+        "componentType": 5125,
+        "count": int(len(cap_idx)),
+        "type": "SCALAR",
+    })
+    cap_mat_idx = len(materials)
+    materials.append({
+        "name": "NeckCapMaterial",
+        "doubleSided": True,
+        "pbrMetallicRoughness": {
+            "baseColorFactor": [0.52, 0.38, 0.32, 1.0],
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.96,
+        },
+    })
+    cap_mesh_idx = len(meshes)
+    meshes.append({
+        "name": "NeckCapMesh",
+        "primitives": [{
+            "attributes": {"POSITION": c_pos_acc, "NORMAL": c_nrm_acc},
+            "indices": c_idx_acc,
+            "material": cap_mat_idx,
+        }],
+    })
+    nodes.append({"mesh": cap_mesh_idx, "name": "NeckCap"})
+
   bin_blob = b"".join(bin_chunks)
   gltf = {
       "asset": {"version": "2.0", "generator": "Katan 3D Nose Simulator"},
