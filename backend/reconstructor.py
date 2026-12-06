@@ -1185,6 +1185,13 @@ class KatanReconstructor:
               * el_smooth[valid]
               * ref_valid_mask[valid].astype(np.float64)
           )
+      # Eye region strictly uses frontal view (|yaw|<16, n·v>=0.6); zero out oblique views
+      eye_zone_v = (d_eye_l[valid] < 0.95) | (d_eye_r[valid] < 0.95) | is_eyeball_tri[valid]
+      if np.any(eye_zone_v):
+        if not is_frontal:
+          w[eye_zone_v] = 0.0
+        else:
+          w[eye_zone_v & (cos_theta[valid] < 0.60)] = 0.0
 
       # Accumulate low-frequency color/exposure blend + track single-best-view for detail & eyes/brows/lips
       accum_low_rgb[valid] += sampled_rgb * w[:, None]
@@ -1215,9 +1222,10 @@ class KatanReconstructor:
     high_best = tex_best - low_best
     tex_lap = np.clip(low_avg + 0.85 * high_best, 0, 255)
 
-    # Single-best-view lock on eyes, eyebrows & lips
+    # Single-best-view lock on eyes, eyebrows & lips with 6-10 px feather
     feat_lock = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
     feat_lock[ys[hit], xs[hit], 0] = np.clip((el_smooth[hit] - 0.20) / 0.25, 0.0, 1.0).astype(np.float32)
+    feat_lock[:, :, 0] = cv2.GaussianBlur(feat_lock[:, :, 0], (15, 15), 0)
     tex = np.clip(
         tex_best * feat_lock + tex_lap * (1.0 - feat_lock), 0, 255
     ).astype(np.uint8)
