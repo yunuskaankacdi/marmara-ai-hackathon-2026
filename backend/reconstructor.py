@@ -1094,8 +1094,7 @@ class KatanReconstructor:
           is_eyeball_tri
           & is_frontal
           & (idx_cam < still_cutoff)
-          & (cos_theta >= 0.15)
-          & not_occluded
+          & (cos_theta >= 0.12)
           & in_bounds
       )
       valid = face_valid | eyeball_valid
@@ -1276,21 +1275,6 @@ class KatanReconstructor:
       cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (5, 5), 0))[:, :, None]
       cav_tone = (skin_median.astype(np.float32) * 0.26)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
-
-    # Prevent warm skin/eyelid bleed onto eyeball triangles; keep unlit/bleed sclera clean neutral white
-    sclera_tone = np.array([216.0, 212.0, 210.0], dtype=np.float32)
-    eye_unhit = is_eyeball_tri & (~hit)
-    if np.any(eye_unhit):
-      tex[ys[eye_unhit], xs[eye_unhit]] = sclera_tone.astype(np.uint8)
-      hit = hit | is_eyeball_tri
-    eye_hit = is_eyeball_tri & hit
-    if np.any(eye_hit):
-      epx = tex[ys[eye_hit], xs[eye_hit]].astype(np.float32)
-      # Suppress warm/pink eyelid-skin bleed on eyeball edge while keeping dark iris intact
-      is_skin_bleed = ((epx[:, 0] - epx[:, 2]) > 22.0) & (epx.mean(axis=1) > 95.0)
-      if np.any(is_skin_bleed):
-        epx[is_skin_bleed] = 0.25 * epx[is_skin_bleed] + 0.75 * sclera_tone[None, :]
-        tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     tex_mask[ys[hit], xs[hit]] = 255

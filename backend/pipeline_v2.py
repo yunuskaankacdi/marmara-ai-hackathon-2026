@@ -607,9 +607,12 @@ def fit_geometry_v2(
                 cos_a = float(np.clip(np.dot(gaze_cur, gaze_tgt), -1.0, 1.0))
                 ang_deg = float(np.degrees(np.arctan2(sin_a, cos_a)))
 
-                if shift_m > 0.003 or ang_deg > 10.0:
-                    print(f"[pipeline_v2] Eye {side_name} alignment skipped (limit exceeded: shift={shift_m*1000:.2f}mm, ang={ang_deg:.2f}deg)")
+                if ang_deg > 10.0:
+                    print(f"[pipeline_v2] Eye {side_name} alignment skipped (rot={ang_deg:.2f}deg > 10deg)")
                     continue
+                if shift_m > 0.0035:
+                    d_world = d_world * (0.0035 / shift_m)
+                    shift_m = 0.0035
 
                 if sin_a > 1e-6:
                     k = rot_axis / sin_a
