@@ -491,6 +491,31 @@ def fit_geometry_v2(
         stage1_np = verts_stage1.cpu().numpy().astype(np.float64)
         stage2_np = (verts_stage1 + offset_nose * nose_freedom_t).cpu().numpy().astype(np.float64)
 
+    # 3) Measure frontal alar/cheek width ratio (MediaPipe 129,358 / 234,454) and narrow X <= 8% if diff >= 4%
+    alar_ratio_obs = None
+    alar_ratio_model = None
+    alar_x_scale = 1.0
+    nose_freedom_np = nose_freedom_t.detach().cpu().numpy().reshape(-1)
+    for c in cam_data:
+        if c.get("obs_2d_t") is not None and c.get("mp_pts") is not None and abs(float(c.get("yaw_deg", 99.0))) < 18.0:
+            mp_pts = c["mp_pts"]
+            if len(mp_pts) > 454:
+                w_alar_obs = float(np.linalg.norm(mp_pts[129, :2] - mp_pts[358, :2]))
+                w_cheek_obs = float(np.linalg.norm(mp_pts[234, :2] - mp_pts[454, :2]))
+                if w_cheek_obs > 1e-3 and w_alar_obs > 1e-3:
+                    alar_ratio_obs = w_alar_obs / w_cheek_obs
+                    # Model frontal width ratio from 3D X span of nose_mask vs cheek span
+                    nose_x = stage2_np[nose_freedom_np > 0.35, 0]
+                    w_alar_mod = float(np.max(nose_x) - np.min(nose_x)) if len(nose_x) > 0 else 0.0
+                    w_cheek_mod = float(np.max(stage2_np[:, 0]) - np.min(stage2_np[:, 0]))
+                    if w_cheek_mod > 1e-4 and w_alar_mod > 1e-4:
+                        alar_ratio_model = w_alar_mod / w_cheek_mod
+                        rel_diff = (alar_ratio_model - alar_ratio_obs) / alar_ratio_obs
+                        if rel_diff >= 0.04:
+                            alar_x_scale = float(np.clip(1.0 - min(rel_diff, 0.08), 0.92, 1.0))
+                            stage2_np[:, 0] *= (1.0 - nose_freedom_np * (1.0 - alar_x_scale))
+            break
+
     # Mandatory mesh safety check (fallback to Stage-1 fitted identity, NEVER to mean template)
     ok_mesh, reason, mesh_stats = validate_mesh_integrity(stage2_np, stage1_np, flame["faces"], edge_u, edge_v)
     safety_fallback = False
@@ -548,6 +573,9 @@ def fit_geometry_v2(
         "mean_profile_sil_px": round(float(np.mean(sil_errs)), 2) if sil_errs else None,
         "safety_fallback": safety_fallback,
         "safety_reason": reason,
+        "alar_cheek_ratio_obs": round(alar_ratio_obs, 4) if alar_ratio_obs is not None else None,
+        "alar_cheek_ratio_model": round(alar_ratio_model, 4) if alar_ratio_model is not None else None,
+        "alar_x_scale": round(alar_x_scale, 4),
         "mesh_stats": mesh_stats,
     }
 

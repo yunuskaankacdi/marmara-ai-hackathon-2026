@@ -1246,12 +1246,12 @@ class KatanReconstructor:
     else:
       skin_median = np.array([210, 168, 142], dtype=np.uint8)
 
-    # Dark low-saturation neutral tone inside nostril cavity with 3-5 px feather
-    nostril_cav = (d_nostril < 0.70) & (nrms_uv[:, 1] < -0.15)
+    # Dark low-saturation neutral tone strictly inside nostril cavity (n_y < -0.50), 3-5 px feather
+    nostril_cav = (d_nostril < 0.35) & (nrms_uv[:, 1] < -0.50) & (d_mouth > 0.90)
     if np.any(nostril_cav):
       cav_mask = np.zeros((tex_size, tex_size), dtype=np.float32)
       cav_mask[ys[nostril_cav], xs[nostril_cav]] = 1.0
-      cav_feather = cv2.GaussianBlur(cav_mask, (7, 7), 0)[:, :, None]
+      cav_feather = cv2.GaussianBlur(cav_mask, (5, 5), 0)[:, :, None]
       cav_tone = np.array([38.0, 30.0, 28.0], dtype=np.float32)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
