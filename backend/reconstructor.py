@@ -1309,6 +1309,17 @@ class KatanReconstructor:
     voronoi_src_mask = cv2.bitwise_and(
         clean_mask, cv2.bitwise_not(feature_border_mask)
     )
+    # Exclude unreliable ear-rim red outliers and deep neck-shadow edge texels from seeding extrapolation
+    unreliable_uv = np.zeros((tex_size, tex_size), dtype=bool)
+    tex_f = tex.astype(np.float32)
+    red_excess = tex_f[ys, xs, 0] - tex_f[ys, xs, 1]
+    skin_lum_med = float(skin_median.mean())
+    lateral_or_neck = (np.abs(pts_uv[:, 0]) > 0.055) | (pts_uv[:, 1] < -0.030)
+    bad_outer = lateral_or_neck & (
+        (red_excess > 42.0) | (tex_f[ys, xs].mean(axis=1) < skin_lum_med * 0.45)
+    )
+    unreliable_uv[ys[bad_outer], xs[bad_outer]] = True
+    voronoi_src_mask[unreliable_uv] = 0
     if not np.any(voronoi_src_mask > 0):
       voronoi_src_mask = clean_mask
 
@@ -1316,7 +1327,18 @@ class KatanReconstructor:
         voronoi_src_mask == 0, return_distances=True, return_indices=True
     )
     extrap_rgb = tex[nearest_y, nearest_x]
-    extrap_smooth = cv2.GaussianBlur(extrap_rgb, (121, 121), 0).astype(
+    vor_w = (voronoi_src_mask > 0).astype(np.float32)
+    k_diff = max(81, (tex_size // 10) | 1)
+    diff_num = cv2.GaussianBlur(tex_f * vor_w[..., None], (k_diff, k_diff), 0)
+    diff_den = cv2.GaussianBlur(vor_w, (k_diff, k_diff), 0)[..., None]
+    extrap_vor_blur = cv2.GaussianBlur(extrap_rgb, (121, 121), 0).astype(
+        np.float32
+    )
+    has_diff = diff_den > 1e-3
+    extrap_diffused = np.where(
+        has_diff, diff_num / np.maximum(diff_den, 1e-3), extrap_vor_blur
+    )
+    extrap_smooth = (0.65 * extrap_diffused + 0.35 * extrap_vor_blur).astype(
         np.float32
     )
 
