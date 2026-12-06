@@ -1315,20 +1315,20 @@ class KatanReconstructor:
       cav_tone = (skin_median.astype(np.float32) * 0.26)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
-    # Natural eyeball sclera handling: preserve photographed iris & shaded sclera,
-    # and softly neutralize lower-eyelid pink skin bleed without hard edges.
-    eb_verts_l = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] > 0]
-    eb_verts_r = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] < 0]
+    # Eyeball sclera cleanup: auto-lock true iris center, smooth radial sclera blend,
+    # and adaptive skin-bleed removal with 3D eyelid/corner ambient occlusion.
+    eb_verts_l = verts_m[3931:][verts_m[3931:, 0] > 0]
+    eb_verts_r = verts_m[3931:][verts_m[3931:, 0] < 0]
 
-    # Match sclera brightness to photo lighting (skin_median)
+    # Neutral, photo-matched sclera base (not flat bright white)
     skin_lum = float(np.mean(skin_median))
-    scl_base = np.clip(skin_lum * 1.08, 135.0, 178.0)
-    sclera_nat = np.array([scl_base * 1.01, scl_base * 0.99, scl_base * 0.98], dtype=np.float32)
+    scl_base = float(np.clip(skin_lum * 1.04, 132.0, 172.0))
+    sclera_nat = np.array([scl_base * 1.00, scl_base * 0.995, scl_base * 0.99], dtype=np.float32)
 
-    # Unhit eyeball pixels (behind eyelids): shaded socket tone so no bright white leaks
+    # Unhit eyeball pixels (behind eyelids): shaded socket tone
     eye_unhit = is_eyeball_tri & (~hit)
     if np.any(eye_unhit):
-      tex[ys[eye_unhit], xs[eye_unhit]] = (sclera_nat * 0.65).astype(np.uint8)
+      tex[ys[eye_unhit], xs[eye_unhit]] = (sclera_nat * 0.62).astype(np.uint8)
 
     eye_hit = is_eyeball_tri & hit
     if np.any(eye_hit):
@@ -1337,40 +1337,62 @@ class KatanReconstructor:
       for eb_v, side_cond in ((eb_verts_l, e_pts[:, 0] > 0), (eb_verts_r, e_pts[:, 0] < 0)):
         if len(eb_v) < 10 or not np.any(side_cond):
           continue
+        pts_s = e_pts[side_cond]
+        epx_s = epx[side_cond]
+
         ctr_eb = eb_v.mean(axis=0)
+        r_eb = max(float(np.median(np.linalg.norm(eb_v - ctr_eb[None, :], axis=1))), 1e-4)
         pole_eb = eb_v[int(np.argmax(eb_v[:, 2]))]
-        fwd_eb = (pole_eb - ctr_eb) / max(np.linalg.norm(pole_eb - ctr_eb), 1e-8)
-        dirs = e_pts[side_cond] - ctr_eb[None, :]
+        fwd_eb = (pole_eb - ctr_eb) / max(float(np.linalg.norm(pole_eb - ctr_eb)), 1e-8)
+
+        dirs = pts_s - ctr_eb[None, :]
         dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
-        cos_ang = np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)
-        ang_deg = np.degrees(np.arccos(cos_ang))
+        ang_pole = np.degrees(np.arccos(np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)))
+        dy = (pts_s[:, 1] - ctr_eb[1]) / r_eb
+        lum = 0.299 * epx_s[:, 0] + 0.587 * epx_s[:, 1] + 0.114 * epx_s[:, 2]
 
-        # Keep photographed iris & visible sclera intact up to 38 deg; only fade far periphery (38..52 deg)
-        scl_w = np.clip((ang_deg - 38.0) / 14.0, 0.0, 1.0)
-        scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
+        # 1) Auto-locate true iris center from darkest central pixels (clamped <=10 deg from pole)
+        iris_dir = fwd_eb
+        cand = (ang_pole < 24.0) & (dy > -0.32) & (dy < 0.30)
+        if np.sum(cand) > 20:
+          c_lum = lum[cand]
+          p25 = float(np.percentile(c_lum, 25))
+          dw = np.clip((p25 + 8.0) - c_lum, 0.0, None)
+          if float(dw.sum()) > 1e-6:
+            est = (dirs[cand] * dw[:, None]).sum(axis=0)
+            est = est / max(float(np.linalg.norm(est)), 1e-8)
+            shift_deg = float(np.degrees(np.arccos(np.clip(np.dot(est, fwd_eb), -1.0, 1.0))))
+            if shift_deg > 10.0:
+              t = 10.0 / shift_deg
+              est = fwd_eb * (1.0 - t) + est * t
+              est = est / max(float(np.linalg.norm(est)), 1e-8)
+            iris_dir = est
 
-        # Subtle eyelid shadow on BOTH upper and lower rims so lower sclera never glows white
-        top_sh = np.clip((e_pts[side_cond, 1] - (ctr_eb[1] + 0.0025)) / 0.0055, 0.0, 1.0)[:, None]
-        bot_sh = np.clip(((ctr_eb[1] - 0.0030) - e_pts[side_cond, 1]) / 0.0055, 0.0, 1.0)[:, None]
-        lid_ao = 1.0 - 0.42 * top_sh - 0.28 * bot_sh
+        ang_iris = np.degrees(np.arccos(np.clip(np.sum(dirs * iris_dir[None, :], axis=1), -1.0, 1.0)))
 
-        scl_target = sclera_nat[None, :] * lid_ao
-        epx_side = epx[side_cond] * (1.0 - scl_w) + scl_target * scl_w
+        # 2) Smooth sclera transition outside true iris (23..31 deg)
+        scl_w = np.clip((ang_iris - 23.0) / 8.0, 0.0, 1.0)
+        scl_w = scl_w * scl_w * (3.0 - 2.0 * scl_w)
 
-        # Soft pink/skin bleed removal on lower eyeball rim (feathered, protects dark iris)
-        lum = epx_side.mean(axis=1)
-        rb_diff = epx_side[:, 0] - epx_side[:, 2]
-        low_w = np.clip(((ctr_eb[1] - 0.0012) - e_pts[side_cond, 1]) / 0.0040, 0.0, 1.0)
-        low_w = low_w * low_w * (3.0 - 2.0 * low_w)
-        lum_w = np.clip((lum - 85.0) / 35.0, 0.0, 1.0)
-        lum_w = lum_w * lum_w * (3.0 - 2.0 * lum_w)
-        pink_w = np.clip((rb_diff - 12.0) / 18.0, 0.0, 1.0)
+        # 3) Adaptive warm/pink lower-lid bleed cleanup outside central iris core (>17 deg)
+        core_mask = ang_iris < 18.0
+        iris_lum = float(np.median(lum[core_mask])) if np.any(core_mask) else 55.0
+        out_core = np.clip((ang_iris - 17.0) / 5.0, 0.0, 1.0)
+        lum_w = np.clip((lum - (iris_lum + 22.0)) / 24.0, 0.0, 1.0)
+        rb_w = np.clip(((epx_s[:, 0] - epx_s[:, 2]) - 8.0) / 12.0, 0.0, 1.0)
+        pink_w = out_core * lum_w * rb_w
         pink_w = pink_w * pink_w * (3.0 - 2.0 * pink_w)
 
-        bleed_w = (low_w * lum_w * pink_w)[:, None]
-        epx_side = epx_side * (1.0 - bleed_w) + (scl_target * 0.92) * bleed_w
+        blend_w = np.maximum(scl_w, pink_w)[:, None]
 
-        epx[side_cond] = epx_side
+        # 4) Natural 3D shading on upper lid, lower lid, and eye corners
+        top_sh = np.clip((dy - 0.16) / 0.38, 0.0, 1.0)
+        bot_sh = np.clip((-0.14 - dy) / 0.38, 0.0, 1.0)
+        side_sh = np.clip((ang_pole - 28.0) / 26.0, 0.0, 1.0)
+        lid_ao = np.clip(1.0 - 0.42 * top_sh - 0.25 * bot_sh - 0.22 * side_sh, 0.42, 1.0)[:, None]
+        scl_target = sclera_nat[None, :] * lid_ao
+
+        epx[side_cond] = epx_s * (1.0 - blend_w) + scl_target * blend_w
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
