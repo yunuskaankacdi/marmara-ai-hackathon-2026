@@ -647,13 +647,6 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
         </section>
 
         <div className="action-footer">
-          <div className="speed-targets">
-            <Clock size={16} />
-            <span>
-              Yerel GPU Üretim Süresi: <strong>Ortalama 4–10 sn</strong> · Fotoğraflar cihazınızda işlenir
-            </span>
-          </div>
-
           <button
             type="button"
             className="btn btn-primary btn-lg"
