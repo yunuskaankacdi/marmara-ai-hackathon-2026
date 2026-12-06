@@ -572,15 +572,15 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
         <section className="upload-section">
           <div className="section-header">
             <div>
-              <h2>2. İsteğe Bağlı Ek Kayıtlar (Kalite & +5 Bonus)</h2>
+              <h2>2. İsteğe Bağlı Ek Kayıtlar (Profil &amp; Detay)</h2>
               <p>
-                Profil fotoğrafları kemer/uç uyumunu artırır; 5–10 sn video ek karelerle ek puan
-                kazandırır.
+                Profil ve bazal fotoğraflar kemer/uç uyumunu artırır; 5–10 sn video en net ek
+                karelerle 3D kaliteyi güçlendirir.
               </p>
             </div>
             {hasVideo && (
               <div className="checklist-pill bonus">
-                <Sparkles size={15} /> Video +5 Bonus Aktif
+                <Sparkles size={15} /> Video Kare Desteği Aktif
               </div>
             )}
           </div>
@@ -650,7 +650,7 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
           <div className="speed-targets">
             <Clock size={16} />
             <span>
-              Hız Bonusu Hedefleri: <strong>&lt; 1 dk (+20)</strong> · &lt; 3 dk (+10) · &lt; 5 dk (+5)
+              Yerel GPU Üretim Süresi: <strong>Ortalama 4–10 sn</strong> · Fotoğraflar cihazınızda işlenir
             </span>
           </div>
 

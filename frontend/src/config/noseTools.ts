@@ -71,7 +71,6 @@ export const MEDIA_SLOTS: MediaSlotConfig[] = [
     accept: 'video/mp4,video/quicktime,video/webm',
     kind: 'video',
     hint: 'Baş sağdan sola yavaşça döner. Otomatik en net kareler seçilir.',
-    bonusBadge: '+5 Bonus',
   },
 ];
 

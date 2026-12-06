@@ -320,7 +320,7 @@ export const StudioScreen: React.FC<StudioScreenProps> = ({
           {reconstruction.video_frames_used && reconstruction.video_frames_used > 0 ? (
             <div className="video-bonus-chip" title="Kısa videodan seçilen en net ek kareler">
               <Film size={13} />
-              <span>+{reconstruction.video_frames_used} Video (+5 Bonus)</span>
+              <span>+{reconstruction.video_frames_used} Video Karesi</span>
             </div>
           ) : null}
         </div>

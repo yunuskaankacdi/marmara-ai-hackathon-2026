@@ -258,7 +258,7 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
         <div className="tool-group">
           <div className="tool-group-label">
             <span>Temel Araçlar (6)</span>
-            <span className="badge-must">Zorunlu Set</span>
+            <span className="badge-must">Temel Set</span>
           </div>
           <div className="tool-list">{basicTools.map(renderSliderCard)}</div>
         </div>
@@ -271,7 +271,7 @@ export const ToolPanel: React.FC<ToolPanelProps> = ({
           >
             <span>Ek Anatomik Araçlar (6)</span>
             <span className="collapse-right">
-              <span className="badge-extra">Artı Puan</span>
+              <span className="badge-extra">İleri Düzey</span>
               {showExtraTools ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
             </span>
           </button>
