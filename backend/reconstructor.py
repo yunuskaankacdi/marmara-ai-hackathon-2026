@@ -1315,12 +1315,12 @@ class KatanReconstructor:
       cav_tone = (skin_median.astype(np.float32) * 0.26)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
-    # Eyeball sclera cleanup: auto-lock true iris center, smooth radial sclera blend,
-    # and adaptive skin-bleed removal with 3D eyelid/corner ambient occlusion.
+    # Natural eyeball handling: preserve photographed iris & lower eyelid silhouette,
+    # fade only far periphery (40..54 deg), and neutralize lower-rim pinkness WITHOUT brightening to white.
     eb_verts_l = verts_m[3931:][verts_m[3931:, 0] > 0]
     eb_verts_r = verts_m[3931:][verts_m[3931:, 0] < 0]
 
-    # Neutral, photo-matched sclera base (not flat bright white)
+    # Match sclera brightness to photo lighting (skin_median)
     skin_lum = float(np.mean(skin_median))
     scl_base = float(np.clip(skin_lum * 1.04, 132.0, 172.0))
     sclera_nat = np.array([scl_base * 1.00, scl_base * 0.995, scl_base * 0.99], dtype=np.float32)
@@ -1347,52 +1347,37 @@ class KatanReconstructor:
 
         dirs = pts_s - ctr_eb[None, :]
         dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
-        ang_pole = np.degrees(np.arccos(np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)))
+        ang_deg = np.degrees(np.arccos(np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)))
         dy = (pts_s[:, 1] - ctr_eb[1]) / r_eb
-        lum = 0.299 * epx_s[:, 0] + 0.587 * epx_s[:, 1] + 0.114 * epx_s[:, 2]
 
-        # 1) Auto-locate true iris center from darkest central pixels (clamped <=10 deg from pole)
-        iris_dir = fwd_eb
-        cand = (ang_pole < 24.0) & (dy > -0.32) & (dy < 0.30)
-        if np.sum(cand) > 20:
-          c_lum = lum[cand]
-          p25 = float(np.percentile(c_lum, 25))
-          dw = np.clip((p25 + 8.0) - c_lum, 0.0, None)
-          if float(dw.sum()) > 1e-6:
-            est = (dirs[cand] * dw[:, None]).sum(axis=0)
-            est = est / max(float(np.linalg.norm(est)), 1e-8)
-            shift_deg = float(np.degrees(np.arccos(np.clip(np.dot(est, fwd_eb), -1.0, 1.0))))
-            if shift_deg > 10.0:
-              t = 10.0 / shift_deg
-              est = fwd_eb * (1.0 - t) + est * t
-              est = est / max(float(np.linalg.norm(est)), 1e-8)
-            iris_dir = est
+        # 1) Keep photographed eye intact; only fade far hidden periphery (40..54 deg)
+        scl_w = np.clip((ang_deg - 40.0) / 14.0, 0.0, 1.0)
+        scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
 
-        ang_iris = np.degrees(np.arccos(np.clip(np.sum(dirs * iris_dir[None, :], axis=1), -1.0, 1.0)))
-
-        # 2) Smooth sclera transition outside true iris (23..31 deg)
-        scl_w = np.clip((ang_iris - 23.0) / 8.0, 0.0, 1.0)
-        scl_w = scl_w * scl_w * (3.0 - 2.0 * scl_w)
-
-        # 3) Adaptive warm/pink lower-lid bleed cleanup outside central iris core (>17 deg)
-        core_mask = ang_iris < 18.0
-        iris_lum = float(np.median(lum[core_mask])) if np.any(core_mask) else 55.0
-        out_core = np.clip((ang_iris - 17.0) / 5.0, 0.0, 1.0)
-        lum_w = np.clip((lum - (iris_lum + 22.0)) / 24.0, 0.0, 1.0)
-        rb_w = np.clip(((epx_s[:, 0] - epx_s[:, 2]) - 8.0) / 12.0, 0.0, 1.0)
-        pink_w = out_core * lum_w * rb_w
-        pink_w = pink_w * pink_w * (3.0 - 2.0 * pink_w)
-
-        blend_w = np.maximum(scl_w, pink_w)[:, None]
-
-        # 4) Natural 3D shading on upper lid, lower lid, and eye corners
         top_sh = np.clip((dy - 0.16) / 0.38, 0.0, 1.0)
         bot_sh = np.clip((-0.14 - dy) / 0.38, 0.0, 1.0)
-        side_sh = np.clip((ang_pole - 28.0) / 26.0, 0.0, 1.0)
-        lid_ao = np.clip(1.0 - 0.42 * top_sh - 0.25 * bot_sh - 0.22 * side_sh, 0.42, 1.0)[:, None]
+        lid_ao = np.clip(1.0 - 0.42 * top_sh - 0.32 * bot_sh, 0.42, 1.0)[:, None]
         scl_target = sclera_nat[None, :] * lid_ao
 
-        epx[side_cond] = epx_s * (1.0 - blend_w) + scl_target * blend_w
+        epx_s = epx_s * (1.0 - scl_w) + scl_target * scl_w
+
+        # 2) Neutralize pink/red cast on lower rim WITHOUT turning it bright white:
+        #    keep original luminance (slightly shaded) and remove only excess redness.
+        lum = 0.299 * epx_s[:, 0] + 0.587 * epx_s[:, 1] + 0.114 * epx_s[:, 2]
+        rg_diff = epx_s[:, 0] - epx_s[:, 1]
+        rb_diff = epx_s[:, 0] - epx_s[:, 2]
+
+        low_w = np.clip((-0.05 - dy) / 0.22, 0.0, 1.0)
+        low_w = low_w * low_w * (3.0 - 2.0 * low_w)
+        lum_w = np.clip((lum - 70.0) / 30.0, 0.0, 1.0)
+        pink_w = np.clip((np.maximum(rg_diff, rb_diff * 0.8) - 8.0) / 16.0, 0.0, 1.0)
+        pink_w = pink_w * pink_w * (3.0 - 2.0 * pink_w)
+
+        desat_w = (low_w * lum_w * pink_w * 0.85)[:, None]
+        neutral_shaded = (lum * 0.92)[:, None] * np.array([[1.02, 1.00, 0.98]], dtype=np.float32)
+
+        epx_s = epx_s * (1.0 - desat_w) + neutral_shaded * desat_w
+        epx[side_cond] = epx_s
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
