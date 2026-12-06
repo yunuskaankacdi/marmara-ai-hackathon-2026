@@ -1050,11 +1050,12 @@ class KatanReconstructor:
         inside_face_hull = lateral_zone & (cos_theta > 0.32)
       else:
         nostril_zone = (
-            (d_nostril < 1.75)
-            & (pts_uv[:, 2] > 0.020)
-            & (nrms_uv[:, 1] < 0.25)
+            (d_nostril < 1.25)
+            & (pts_uv[:, 2] > 0.022)
+            & (nrms_uv[:, 1] < 0.05)
+            & (cos_theta >= 0.40)
         )
-        hull_w = np.clip((1.75 - d_nostril) / 0.85, 0.0, 1.0)
+        hull_w = np.clip((1.25 - d_nostril) / 0.60, 0.0, 1.0)
         hull_w = hull_w * hull_w * (3.0 - 2.0 * hull_w)
         inside_face_hull = nostril_zone & (hull_w > 0.02)
 
@@ -1166,7 +1167,7 @@ class KatanReconstructor:
       )
 
       if is_bottom:
-        nostril_boost = 1.0 + 3.5 * np.exp(-1.5 * (d_nostril[valid] ** 2))
+        nostril_boost = 1.0 + 1.2 * np.exp(-1.8 * (d_nostril[valid] ** 2))
         eye_mouth_block = 1.0 - np.maximum.reduce([
             np.exp(-1.5 * (d_eye_l[valid] ** 2)),
             np.exp(-1.5 * (d_eye_r[valid] ** 2)),
@@ -1175,9 +1176,8 @@ class KatanReconstructor:
         w *= nostril_boost * np.clip(eye_mouth_block, 0.0, 1.0)
       else:
         if has_bottom_view:
-          # Suppress oblique/front views inside nostril cavity when bottom photo is provided
-          nostril_damp = 1.0 - 0.88 * np.exp(-1.8 * (d_nostril[valid] ** 2))
-          w *= np.clip(nostril_damp, 0.12, 1.0)
+          nostril_damp = 1.0 - 0.50 * np.exp(-2.0 * (d_nostril[valid] ** 2))
+          w *= np.clip(nostril_damp, 0.50, 1.0)
         if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
           w *= (
               1.0
@@ -1247,6 +1247,42 @@ class KatanReconstructor:
       ).astype(np.uint8)
     else:
       skin_median = np.array([210, 168, 142], dtype=np.uint8)
+
+    # Concavity-based symmetric nostril cavity darkening (keeps columella skin-toned)
+    xc, yc, zc = nostril_ctr[0], nostril_ctr[1], nostril_ctr[2]
+    in_roi = (
+        (np.abs(verts_m[:, 0] - xc) < 0.022)
+        & (verts_m[:, 1] >= yc - 0.012)
+        & (verts_m[:, 1] <= yc + 0.008)
+        & (verts_m[:, 2] > zc - 0.015)
+    )
+    roi_ids = np.where(in_roi)[0]
+    cand_v = np.zeros(len(verts_m), dtype=np.float32)
+    if len(roi_ids) > 0:
+      nbr_sum = np.zeros_like(verts_m)
+      nbr_cnt = np.zeros(len(verts_m), dtype=np.float32)
+      f_arr = np.asarray(faces, dtype=np.int64)
+      for a, b in ((0, 1), (1, 2), (2, 0), (1, 0), (2, 1), (0, 2)):
+        np.add.at(nbr_sum, f_arr[:, a], verts_m[f_arr[:, b]])
+        np.add.at(nbr_cnt, f_arr[:, a], 1.0)
+      nbr_mean = nbr_sum[roi_ids] / np.maximum(nbr_cnt[roi_ids, None], 1.0)
+      concavity = np.sum((nbr_mean - verts_m[roi_ids]) * vn[roi_ids], axis=1)
+      is_cand = (concavity > 0.00015) & (np.abs(verts_m[roi_ids, 0] - xc) > 0.003)
+      cand_v[roi_ids[is_cand]] = 1.0
+    cav_score = (
+        bw0 * cand_v[tris_hit[:, 0]]
+        + bw1 * cand_v[tris_hit[:, 1]]
+        + bw2 * cand_v[tris_hit[:, 2]]
+    )
+    nostril_cav_raw = (cav_score > 0.35) & (np.abs(pts_uv[:, 0] - xc) > 0.003)
+    if np.any(nostril_cav_raw):
+      cav_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+      cav_mask[ys[nostril_cav_raw], xs[nostril_cav_raw]] = 255
+      cav_mask = cv2.bitwise_or(cav_mask, cv2.flip(cav_mask, 1))
+      cav_mask = cv2.morphologyEx(cav_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+      cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (5, 5), 0))[:, :, None]
+      cav_tone = (skin_median.astype(np.float32) * 0.32)[None, None, :]
+      tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     tex_mask[ys[hit], xs[hit]] = 255
