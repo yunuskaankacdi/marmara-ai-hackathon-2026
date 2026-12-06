@@ -587,11 +587,11 @@ def fit_geometry_v2(
                 du, dv = float(target_iris[0] - uv_p[0]), float(target_iris[1] - uv_p[1])
                 d_cam = np.array([du * pc_p[2] / fc, dv * pc_p[2] / fc, 0.0], dtype=np.float64)
                 d_world = Rf.T @ d_cam
-                # Seat eyeball Z snugly behind eyelid rim (0.4mm behind lid front) to close lower-lid gap
+                # Seat eyeball Z flush with eyelid rim to close lower-lid gap
                 near_lid = skin_pts[(np.linalg.norm(skin_pts[:, :2] - ctr[:2], axis=1) < 0.016) & (skin_pts[:, 2] > ctr[2] - 0.004)]
                 if len(near_lid) > 5:
                     lid_z = float(np.percentile(near_lid[:, 2], 70))
-                    dz = float(np.clip((lid_z - 0.0004) - pole[2], -0.0018, 0.0018))
+                    dz = float(np.clip(lid_z - pole[2], -0.0020, 0.0020))
                     d_world[2] = dz
                 else:
                     d_world[2] = 0.0

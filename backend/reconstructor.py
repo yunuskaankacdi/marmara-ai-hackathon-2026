@@ -1226,10 +1226,11 @@ class KatanReconstructor:
     high_best = tex_best - low_best
     tex_lap = np.clip(low_avg + 0.85 * high_best, 0, 255)
 
-    # Single-best-view lock on eyes, eyebrows & lips with 6-10 px feather
+    # Single-best-view lock on eyes, eyebrows & lips with 6-10 px feather; lock eyeball 100% to tex_best
     feat_lock = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
     feat_lock[ys[hit], xs[hit], 0] = np.clip((el_smooth[hit] - 0.20) / 0.25, 0.0, 1.0).astype(np.float32)
     feat_lock[:, :, 0] = cv2.GaussianBlur(feat_lock[:, :, 0], (15, 15), 0)
+    feat_lock[ys[is_eyeball_tri & hit], xs[is_eyeball_tri & hit], 0] = 1.0
     tex = np.clip(
         tex_best * feat_lock + tex_lap * (1.0 - feat_lock), 0, 255
     ).astype(np.uint8)
@@ -1275,6 +1276,30 @@ class KatanReconstructor:
       cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (5, 5), 0))[:, :, None]
       cav_tone = (skin_median.astype(np.float32) * 0.26)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
+
+    # Clean eyeball sclera outside iris (remove baked upper-lash dome & lower-lid pink band on eyeball)
+    eye_hit = is_eyeball_tri & hit
+    if np.any(eye_hit):
+      eb_verts_l = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] > 0]
+      eb_verts_r = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] < 0]
+      epx = tex[ys[eye_hit], xs[eye_hit]].astype(np.float32)
+      e_pts = pts_uv[eye_hit]
+      sclera_clean = np.array([198.0, 190.0, 188.0], dtype=np.float32)
+      for eb_v, side_cond in ((eb_verts_l, e_pts[:, 0] > 0), (eb_verts_r, e_pts[:, 0] < 0)):
+        if len(eb_v) < 10 or not np.any(side_cond):
+          continue
+        ctr_eb = eb_v.mean(axis=0)
+        pole_eb = eb_v[int(np.argmax(eb_v[:, 2]))]
+        fwd_eb = (pole_eb - ctr_eb) / max(np.linalg.norm(pole_eb - ctr_eb), 1e-8)
+        dirs = e_pts[side_cond] - ctr_eb[None, :]
+        dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
+        cos_ang = np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)
+        ang_deg = np.degrees(np.arccos(cos_ang))
+        # Keep real iris intact (<23 deg), softly fade outer lash/lid bleed (23..36 deg) to natural sclera
+        scl_w = np.clip((ang_deg - 23.0) / 13.0, 0.0, 1.0)
+        scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
+        epx[side_cond] = epx[side_cond] * (1.0 - scl_w) + sclera_clean[None, :] * scl_w
+      tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     tex_mask[ys[hit], xs[hit]] = 255
