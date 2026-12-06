@@ -74,7 +74,7 @@ function bakeWorldTransforms(root: THREE.Object3D): void {
   root.updateMatrixWorld(true);
 }
 
-function upgradeToClinicalSkinMaterial(mat: THREE.Material, keepDoubleSide = false): THREE.Material {
+function upgradeToClinicalSkinMaterial(mat: THREE.Material): THREE.Material {
   if (!(mat instanceof THREE.MeshStandardMaterial)) {
     return mat;
   }
@@ -92,7 +92,7 @@ function upgradeToClinicalSkinMaterial(mat: THREE.Material, keepDoubleSide = fal
     sheenRoughness: 0.92,
     sheenColor: new THREE.Color('#ffe5d6'),
     clearcoat: 0.0,
-    side: keepDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    side: THREE.DoubleSide,
     depthWrite: true,
     depthTest: true,
     vertexColors: mat.vertexColors,
@@ -106,9 +106,9 @@ function upgradeToClinicalSkinMaterial(mat: THREE.Material, keepDoubleSide = fal
   return phys;
 }
 
-function enforceFrontSideDepth(mat: THREE.Material, keepDoubleSide = false): THREE.Material {
-  const upgraded = upgradeToClinicalSkinMaterial(mat, keepDoubleSide);
-  upgraded.side = keepDoubleSide ? THREE.DoubleSide : THREE.FrontSide;
+function enforceFrontSideDepth(mat: THREE.Material): THREE.Material {
+  const upgraded = upgradeToClinicalSkinMaterial(mat);
+  upgraded.side = THREE.DoubleSide;
   upgraded.depthWrite = true;
   upgraded.depthTest = true;
   upgraded.needsUpdate = true;
@@ -120,16 +120,10 @@ function normalizeMaterialForSkin(root: THREE.Object3D): void {
     if (child instanceof THREE.Mesh) {
       child.castShadow = true;
       child.receiveShadow = true;
-      const isHair = child.name === 'KatanHair';
       if (Array.isArray(child.material)) {
-        child.material = child.material.map((m) =>
-          enforceFrontSideDepth(m, isHair || m.name === 'HairMaterial')
-        );
+        child.material = child.material.map((m) => enforceFrontSideDepth(m));
       } else if (child.material) {
-        child.material = enforceFrontSideDepth(
-          child.material,
-          isHair || child.material.name === 'HairMaterial'
-        );
+        child.material = enforceFrontSideDepth(child.material);
       }
     }
   });

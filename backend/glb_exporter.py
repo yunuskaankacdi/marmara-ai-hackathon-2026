@@ -385,20 +385,12 @@ def export_head_glb(
         "count": int(len(cap_idx)),
         "type": "SCALAR",
     })
-    # Derive flat skin tone from neck-rim UV median (-6% brightness, sRGB->linear)
-    tex_rgb_arr = np.asarray(texture_img.convert("RGB"), dtype=np.float32)
-    th_c, tw_c = tex_rgb_arr.shape[:2]
-    nu = np.clip(np.round(uv[neck_v_ids, 0] * (tw_c - 1)).astype(np.int32), 0, tw_c - 1)
-    nv = np.clip(np.round(uv[neck_v_ids, 1] * (th_c - 1)).astype(np.int32), 0, th_c - 1)
-    neck_srgb = np.median(tex_rgb_arr[nv, nu], axis=0) / 255.0
-    neck_lin = np.clip((neck_srgb * 0.94) ** 2.2, 0.05, 0.85).tolist()
-
     cap_mat_idx = len(materials)
     materials.append({
         "name": "NeckCapMaterial",
-        "doubleSided": False,
+        "doubleSided": True,
         "pbrMetallicRoughness": {
-            "baseColorFactor": [float(neck_lin[0]), float(neck_lin[1]), float(neck_lin[2]), 1.0],
+            "baseColorFactor": [0.52, 0.38, 0.32, 1.0],
             "metallicFactor": 0.0,
             "roughnessFactor": 0.96,
         },
