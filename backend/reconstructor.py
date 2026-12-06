@@ -1384,18 +1384,19 @@ class KatanReconstructor:
       except Exception:
         pass
 
-    neck_pts_mask = hit & (pts_uv[:, 1] < -0.045) & (pts_uv[:, 1] > -0.088)
-    if int(np.sum(neck_pts_mask)) > 100:
-      neck_med = np.median(
-          tex[ys[neck_pts_mask], xs[neck_pts_mask]], axis=0
-      ).astype(np.float32)
-      skin_bg = np.clip(
-          0.55 * neck_med + 0.45 * skin_median.astype(np.float32) * 0.92,
-          80,
-          232,
-      )
+    # Frontal forehead/cheek skin median to unify face, ear & neck tone (no visible steps)
+    jaw_mask = hit & (pts_uv[:, 1] >= -0.042) & (pts_uv[:, 1] <= -0.012) & (pts_uv[:, 2] > 0.0)
+    cheek_forehead_mask = hit & (pts_uv[:, 1] >= -0.010) & (pts_uv[:, 1] <= 0.045) & (pts_uv[:, 2] > 0.020)
+    if int(np.sum(cheek_forehead_mask)) > 150:
+      frontal_skin_med = np.median(tex[ys[cheek_forehead_mask], xs[cheek_forehead_mask]], axis=0).astype(np.float32)
     else:
-      skin_bg = np.clip(skin_median.astype(np.float32) * 0.90, 85, 232)
+      frontal_skin_med = skin_median.astype(np.float32)
+    if int(np.sum(jaw_mask)) > 100:
+      jaw_skin_med = np.median(tex[ys[jaw_mask], xs[jaw_mask]], axis=0).astype(np.float32)
+      neck_base_tone = np.clip(0.55 * jaw_skin_med + 0.45 * frontal_skin_med, 65, 232)
+    else:
+      neck_base_tone = np.clip(frontal_skin_med, 65, 232)
+    skin_bg = np.clip(neck_base_tone * 0.94, 60, 228)
 
     y3d_map = np.full((tex_size, tex_size), -0.02, dtype=np.float32)
     z3d_map = np.full((tex_size, tex_size), -0.05, dtype=np.float32)
@@ -1403,6 +1404,11 @@ class KatanReconstructor:
     z3d_map[ys, xs] = pts_uv[:, 2].astype(np.float32)
     y3d_map = cv2.GaussianBlur(y3d_map, (25, 25), 0)
     z3d_map = cv2.GaussianBlur(z3d_map, (25, 25), 0)
+
+    # Low-frequency neck gradient (-5% to -8% brightness downward) with 20-30 px jawline feather
+    neck_depth = np.clip((-0.030 - y3d_map) / 0.065, 0.0, 1.0)[..., None]
+    neck_grad = neck_base_tone[None, None, :] * (0.95 - 0.03 * neck_depth)
+    neck_feather = np.clip((-0.028 - y3d_map) / 0.024, 0.0, 1.0)[..., None]
 
     top_hair = np.clip((y3d_map - 0.042) / 0.038, 0.0, 1.0)
     back_hair = np.clip((-z3d_map - 0.015) / 0.040, 0.0, 1.0) * np.clip(
@@ -1424,8 +1430,10 @@ class KatanReconstructor:
         np.float32
     )
     alpha = np.clip(dist_in / 32.0, 0.0, 1.0)[..., None]
+    face_comp = tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha)
+    neck_only_w = neck_feather * (1.0 - hair_factor)
     final_rgb = np.clip(
-        tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha), 0, 255
+        face_comp * (1.0 - neck_only_w) + neck_grad * neck_only_w, 0, 255
     ).astype(np.uint8)
     return Image.fromarray(final_rgb, mode="RGB")
 
