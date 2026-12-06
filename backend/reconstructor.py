@@ -1050,11 +1050,12 @@ class KatanReconstructor:
         inside_face_hull = lateral_zone & (cos_theta > 0.32)
       else:
         nostril_zone = (
-            (d_nostril < 1.75)
-            & (pts_uv[:, 2] > 0.020)
-            & (nrms_uv[:, 1] < 0.25)
+            (d_nostril < 1.15)
+            & (pts_uv[:, 2] > 0.025)
+            & (nrms_uv[:, 1] < -0.05)
+            & (cos_theta >= 0.45)
         )
-        hull_w = np.clip((1.75 - d_nostril) / 0.85, 0.0, 1.0)
+        hull_w = np.clip((1.15 - d_nostril) / 0.55, 0.0, 1.0)
         hull_w = hull_w * hull_w * (3.0 - 2.0 * hull_w)
         inside_face_hull = nostril_zone & (hull_w > 0.02)
 
@@ -1072,8 +1073,9 @@ class KatanReconstructor:
       not_occluded = occ_w > 0.02
 
       is_frontal = (not is_bottom) and has_lms and (abs(info.yaw_deg) < 16.0)
-      # Strict grazing-angle rejection (n·v >= 0.25) across skin to prevent nostril/eyelid smear
-      cos_min = 0.25
+      # Strict grazing-angle rejection (n·v >= 0.25) across skin; >= 0.45 under nose/nostril cavity
+      is_under_nose = (d_nostril < 0.95) & (nrms_uv[:, 1] < -0.10)
+      cos_min = np.where(is_under_nose, 0.45, 0.25)
       in_bounds = (
           (z_cam > 0.05)
           & (u_hd >= 1.0)
@@ -1166,7 +1168,7 @@ class KatanReconstructor:
       )
 
       if is_bottom:
-        nostril_boost = 1.0 + 3.5 * np.exp(-1.5 * (d_nostril[valid] ** 2))
+        nostril_boost = 1.0 + 0.8 * np.exp(-2.0 * (d_nostril[valid] ** 2))
         eye_mouth_block = 1.0 - np.maximum.reduce([
             np.exp(-1.5 * (d_eye_l[valid] ** 2)),
             np.exp(-1.5 * (d_eye_r[valid] ** 2)),
@@ -1175,9 +1177,9 @@ class KatanReconstructor:
         w *= nostril_boost * np.clip(eye_mouth_block, 0.0, 1.0)
       else:
         if has_bottom_view:
-          # Suppress oblique/front views inside nostril cavity when bottom photo is provided
-          nostril_damp = 1.0 - 0.88 * np.exp(-1.8 * (d_nostril[valid] ** 2))
-          w *= np.clip(nostril_damp, 0.12, 1.0)
+          # Gently blend oblique/front views with bottom photo without hard nostril cutout
+          nostril_damp = 1.0 - 0.45 * np.exp(-2.0 * (d_nostril[valid] ** 2))
+          w *= np.clip(nostril_damp, 0.55, 1.0)
         if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
           w *= (
               1.0
@@ -1211,9 +1213,17 @@ class KatanReconstructor:
     tex_best[ys[hit], xs[hit]] = np.clip(best_high_rgb[hit], 0, 255).astype(np.float32)
 
     low_avg = cv2.GaussianBlur(tex_avg, (17, 17), 0)
+    low_neck = cv2.GaussianBlur(tex_avg, (65, 65), 0)
     low_best = cv2.GaussianBlur(tex_best, (17, 17), 0)
     high_best = tex_best - low_best
-    tex_lap = np.clip(low_avg + 0.85 * high_best, 0, 255)
+    detail_w = np.full((tex_size, tex_size, 1), 0.85, dtype=np.float32)
+    neck_fade = np.clip((pts_uv[:, 1] + 0.055) / 0.035, 0.0, 1.0).astype(np.float32)
+    nostril_fade = (1.0 - 0.70 * np.exp(-2.0 * (d_nostril ** 2))).astype(np.float32)
+    detail_w[ys, xs, 0] = 0.85 * neck_fade * nostril_fade
+    neck_smooth_w = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
+    neck_smooth_w[ys, xs, 0] = (1.0 - neck_fade)
+    base_low = low_avg * (1.0 - neck_smooth_w) + low_neck * neck_smooth_w
+    tex_lap = np.clip(base_low + detail_w * high_best, 0, 255)
 
     # Single-best-view lock on eyes, eyebrows & lips
     feat_lock = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
@@ -1235,6 +1245,15 @@ class KatanReconstructor:
       ).astype(np.uint8)
     else:
       skin_median = np.array([210, 168, 142], dtype=np.uint8)
+
+    # Dark low-saturation neutral tone inside nostril cavity with 3-5 px feather
+    nostril_cav = (d_nostril < 0.70) & (nrms_uv[:, 1] < -0.15)
+    if np.any(nostril_cav):
+      cav_mask = np.zeros((tex_size, tex_size), dtype=np.float32)
+      cav_mask[ys[nostril_cav], xs[nostril_cav]] = 1.0
+      cav_feather = cv2.GaussianBlur(cav_mask, (7, 7), 0)[:, :, None]
+      cav_tone = np.array([38.0, 30.0, 28.0], dtype=np.float32)[None, None, :]
+      tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     tex_mask[ys[hit], xs[hit]] = 255
