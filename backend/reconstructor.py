@@ -461,6 +461,31 @@ class KatanReconstructor:
     dense_t = torch.tensor(dense_aligned, dtype=torch.float32, device=dev)
 
     face_mask_t = torch.tensor(self.face_mask, dtype=torch.bool, device=dev)
+    nose_mask_t = torch.tensor(self.nose_mask, dtype=torch.bool, device=dev)
+    nose_edge_w = torch.tensor(
+        np.clip(
+            1.0
+            - 0.65
+            * np.maximum(
+                smooth_nose_w_arr := np.clip(
+                    (0.030 - np.abs(v_tpl[:, 0])) / 0.008, 0.0, 1.0
+                )
+                * np.clip((v_tpl[:, 1] + 0.022) / 0.010, 0.0, 1.0)
+                * np.clip((0.042 - v_tpl[:, 1]) / 0.010, 0.0, 1.0)
+                * np.clip((v_tpl[:, 2] - 0.032) / 0.010, 0.0, 1.0),
+                0.0,
+            )[self.edge_u],
+            0.35,
+            1.0,
+        ),
+        dtype=torch.float32,
+        device=dev,
+    ).unsqueeze(-1)
+    nose_mag_w = torch.tensor(
+        1.0 - 0.85 * smooth_nose_w_arr,
+        dtype=torch.float32,
+        device=dev,
+    ).unsqueeze(-1)
     freedom = torch.tensor(
         self.freedom_weights, dtype=torch.float32, device=dev
     ).unsqueeze(-1)
@@ -518,19 +543,32 @@ class KatanReconstructor:
       dense_final_t = (dense_t * d_scale + d_trans[None, :]).detach()
       lm_final_t = (lm_obs_t * d_scale + d_trans[None, :]).detach()
 
-    # Stage 2: Smooth non-rigid refinement (strong Laplacian edge rigidity prevents triangle crumpling)
+    # Stage 2: Smooth non-rigid refinement (strong Laplacian edge rigidity on eyelids/lips; dedicated nose fit for hump/tip/wings)
     offset = torch.zeros_like(verts_stage1, requires_grad=True)
     base_edge_diff = verts_stage1[edge_u_t] - verts_stage1[edge_v_t]
+    base_edge_len = torch.norm(base_edge_diff, dim=1).clamp(min=1e-5)
+    nose_dense_mask = (
+        (dense_final_t[:, 2] > 0.028)
+        & (torch.abs(dense_final_t[:, 0]) < 0.034)
+        & (dense_final_t[:, 1] > -0.026)
+        & (dense_final_t[:, 1] < 0.046)
+    )
+    dense_nose_t = dense_final_t[nose_dense_mask]
+    lm_w_s2 = torch.where(
+        torch.tensor(is_nose_lm, dtype=torch.bool, device=dev).unsqueeze(-1),
+        lm_w_t * 1.6,
+        lm_w_t,
+    )
 
-    opt2 = torch.optim.Adam([offset], lr=0.0015)
-    for _ in range(115):
+    opt2 = torch.optim.Adam([offset], lr=0.0018)
+    for _ in range(135):
       opt2.zero_grad()
       cur_verts = verts_stage1 + offset * freedom
 
-      # Landmark fidelity
-      loss_lm = torch.mean(lm_w_t * (cur_verts[lm_idx_t] - lm_final_t) ** 2)
+      # Landmark fidelity (boosted on dorsal bridge, tip, and alar wings)
+      loss_lm = torch.mean(lm_w_s2 * (cur_verts[lm_idx_t] - lm_final_t) ** 2)
 
-      # Bilateral surface fit on face & nose
+      # Bilateral surface fit on face + dedicated nose-only bilateral fit (prevents cheek averaging from flattening hump)
       face_v = cur_verts[face_mask_t]
       dists = torch.cdist(
           dense_final_t.unsqueeze(0), face_v.unsqueeze(0)
@@ -542,21 +580,42 @@ class KatanReconstructor:
       if valid_m.any():
         loss_fit = loss_fit + 0.6 * torch.mean(d_mesh_to_obs[valid_m] ** 2)
 
-      # Strong edge-length rigidity keeps eyelids, nostrils & lips smooth without self-intersection
+      loss_nose_fit = torch.tensor(0.0, device=dev)
+      if len(dense_nose_t) >= 30 and nose_mask_t.any():
+        nose_v = cur_verts[nose_mask_t]
+        n_dists = torch.cdist(
+            dense_nose_t.unsqueeze(0), nose_v.unsqueeze(0)
+        ).squeeze(0)
+        dn_obs, _ = n_dists.min(dim=1)
+        dn_mesh, _ = n_dists.min(dim=0)
+        valid_nm = dn_mesh < 0.014
+        loss_nose_fit = torch.mean(torch.clamp(dn_obs, max=0.014) ** 2)
+        if valid_nm.any():
+          loss_nose_fit = loss_nose_fit + 0.8 * torch.mean(
+              dn_mesh[valid_nm] ** 2
+          )
+
+      # Edge-length rigidity (relaxed smoothly on nose bridge/tip; strict on eyelids/nostrils) + anti-collapse guard
       cur_edge_diff = cur_verts[edge_u_t] - cur_verts[edge_v_t]
-      loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
-      loss_mag = torch.mean((offset * freedom) ** 2)
+      cur_edge_len = torch.norm(cur_edge_diff, dim=1)
+      loss_smooth = torch.mean(nose_edge_w * (cur_edge_diff - base_edge_diff) ** 2)
+      loss_anti_fold = torch.mean(
+          torch.relu(0.45 * base_edge_len - cur_edge_len) ** 2
+      )
+      loss_mag = torch.mean((offset * nose_mag_w) ** 2)
 
       loss = (
           8.5 * loss_lm
-          + 26.0 * loss_fit
-          + 72.0 * loss_smooth
-          + 0.9 * loss_mag
+          + 22.0 * loss_fit
+          + 38.0 * loss_nose_fit
+          + 68.0 * loss_smooth
+          + 240.0 * loss_anti_fold
+          + 0.45 * loss_mag
       )
       loss.backward()
       opt2.step()
       with torch.no_grad():
-        offset.clamp_(-0.012, 0.012)
+        offset.clamp_(-0.014, 0.014)
 
     with torch.no_grad():
       fitted_verts = (
