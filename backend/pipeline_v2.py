@@ -599,13 +599,16 @@ def fit_geometry_v2(
                 else:
                     ev_new = ev + d_world
 
-                # Eyelid penetration check: ensure nearby skin vertices (>= z_ctr) stay outside eyeball radius
+                # Eyelid penetration check: compare min skin distance before vs after (relative check)
                 ctr_new = ev_new.mean(axis=0)
-                r_eye = float(np.max(np.linalg.norm(ev_new - ctr_new, axis=1)))
-                near_skin = skin_pts[(np.linalg.norm(skin_pts - ctr_new, axis=1) < 0.025) & (skin_pts[:, 2] > ctr_new[2])]
-                if len(near_skin) > 0 and float(np.min(np.linalg.norm(near_skin - ctr_new, axis=1))) < (r_eye - 0.0005):
-                    print(f"[pipeline_v2] Eye {side_name} translation reverted (eyelid penetration detected)")
-                    continue
+                near_b = skin_pts[(np.linalg.norm(skin_pts - ctr, axis=1) < 0.025) & (skin_pts[:, 2] > ctr[2])]
+                near_a = skin_pts[(np.linalg.norm(skin_pts - ctr_new, axis=1) < 0.025) & (skin_pts[:, 2] > ctr_new[2])]
+                if len(near_b) > 0 and len(near_a) > 0:
+                    min_d_b = float(np.min(np.linalg.norm(near_b - ctr, axis=1)))
+                    min_d_a = float(np.min(np.linalg.norm(near_a - ctr_new, axis=1)))
+                    if min_d_a < (min_d_b - 0.0012):
+                        print(f"[pipeline_v2] Eye {side_name} translation reverted (penetration: {min_d_b*1000:.2f}->{min_d_a*1000:.2f}mm)")
+                        continue
 
                 fitted_verts[e_idx] = ev_new
                 pole_new = ev_new[int(np.argmax(ev_new[:, 2]))]

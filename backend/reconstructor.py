@@ -1185,13 +1185,17 @@ class KatanReconstructor:
               * el_smooth[valid]
               * ref_valid_mask[valid].astype(np.float64)
           )
-      # Eye region strictly uses frontal view (|yaw|<16, n·v>=0.6); zero out oblique views
-      eye_zone_v = (d_eye_l[valid] < 0.95) | (d_eye_r[valid] < 0.95) | is_eyeball_tri[valid]
+      # Eye/eyelid region (exclude eyebrows above eye_ctr[1]+0.008) uses frontal view (|yaw|<16, n·v>=0.48)
+      eye_zone_v = (
+          ((d_eye_l[valid] < 0.58) & (pts_uv[valid, 1] < eye_l_ctr[1] + 0.008))
+          | ((d_eye_r[valid] < 0.58) & (pts_uv[valid, 1] < eye_r_ctr[1] + 0.008))
+          | is_eyeball_tri[valid]
+      )
       if np.any(eye_zone_v):
         if not is_frontal:
           w[eye_zone_v] = 0.0
         else:
-          w[eye_zone_v & (cos_theta[valid] < 0.60)] = 0.0
+          w[eye_zone_v & (cos_theta[valid] < 0.48)] = 0.0
 
       # Accumulate low-frequency color/exposure blend + track single-best-view for detail & eyes/brows/lips
       accum_low_rgb[valid] += sampled_rgb * w[:, None]
