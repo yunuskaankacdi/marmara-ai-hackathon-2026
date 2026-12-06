@@ -27,6 +27,44 @@ def _compute_vertex_normals(
   return (vn / np.maximum(lens, 1e-8)).astype(np.float32)
 
 
+def _filter_eyelid_occlusion_faces(
+    verts: np.ndarray, faces: np.ndarray
+) -> np.ndarray:
+  """Remove inter-eyelid skin triangles that sit inside the front eyeball hemisphere."""
+  if len(verts) < 5023 or len(faces) == 0:
+    return faces
+
+  eye_verts = verts[3931:]
+  left_eye = eye_verts[eye_verts[:, 0] > 0.0]
+  right_eye = eye_verts[eye_verts[:, 0] < 0.0]
+  if len(left_eye) < 20 or len(right_eye) < 20:
+    return faces
+
+  skin_tri = np.all(faces < 3931, axis=1)
+  tri_centers = verts[faces].mean(axis=1)
+  occluding = np.zeros(len(faces), dtype=bool)
+
+  for eye_pts in (left_eye, right_eye):
+    center = eye_pts.mean(axis=0)
+    radius = float(np.median(np.linalg.norm(eye_pts - center[None, :], axis=1)))
+    if radius <= 1e-6:
+      continue
+    rel = tri_centers - center[None, :]
+    dist = np.linalg.norm(rel, axis=1)
+    in_front_aperture = (
+        skin_tri
+        & (dist < radius * 0.992)
+        & (rel[:, 2] > radius * 0.35)
+        & (np.abs(rel[:, 0]) < radius * 0.85)
+        & (np.abs(rel[:, 1]) < radius * 0.65)
+    )
+    occluding |= in_front_aperture
+
+  if not np.any(occluding):
+    return faces
+  return faces[~occluding]
+
+
 def make_placeholder_skin_texture(size: int = 1024) -> Image.Image:
   """Create a clean representative skin texture for frontend sample/testing."""
   img = Image.new("RGB", (size, size), (218, 174, 148))
@@ -87,9 +125,11 @@ def export_head_glb(
 ) -> Path:
   """Write a glTF 2.0 binary (.glb) with embedded PNG texture and named morph targets."""
   verts = np.asarray(vertices, dtype=np.float32)
-  tris = np.asarray(faces, dtype=np.uint32).reshape(-1)
+  faces_np = np.asarray(faces, dtype=np.int32)
+  normals = _compute_vertex_normals(verts, faces_np)
+  render_faces = _filter_eyelid_occlusion_faces(verts, faces_np)
+  tris = np.asarray(render_faces, dtype=np.uint32).reshape(-1)
   uv = np.asarray(uvs, dtype=np.float32)
-  normals = _compute_vertex_normals(verts, np.asarray(faces, dtype=np.int32))
 
   order = tool_order or list(morph_targets.keys())
 
