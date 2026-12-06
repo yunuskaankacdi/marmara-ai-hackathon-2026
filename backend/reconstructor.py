@@ -1246,25 +1246,69 @@ class KatanReconstructor:
     else:
       skin_median = np.array([210, 168, 142], dtype=np.uint8)
 
-    # Symmetric nostril cavity mask via |x| (keeps columella skin-toned, closes small gaps)
-    x_sym = np.abs(pts_uv[:, 0] - nostril_ctr[0])
-    d_hole_sym = np.sqrt(
-        ((x_sym - 0.0085) / 0.0042) ** 2
-        + ((pts_uv[:, 1] - (nostril_ctr[1] - 0.002)) / 0.0038) ** 2
-        + ((pts_uv[:, 2] - (nostril_ctr[2] - 0.003)) / 0.0055) ** 2
+    # Concavity-based nostril cavity detection on fitted_verts_m around subnasale (3552)
+    xc, yc, zc = nostril_ctr[0], nostril_ctr[1], nostril_ctr[2]
+    in_roi = (
+        (np.abs(verts_m[:, 0] - xc) < 0.022)
+        & (verts_m[:, 1] >= yc - 0.012)
+        & (verts_m[:, 1] <= yc + 0.008)
+        & (verts_m[:, 2] > zc - 0.015)
     )
-    nostril_cav = (d_hole_sym < 1.0) & (x_sym > 0.0035) & (nrms_uv[:, 1] < -0.20) & (d_mouth > 0.90)
-    if np.any(nostril_cav):
+    roi_ids = np.where(in_roi)[0]
+    cand_v = np.zeros(len(verts_m), dtype=np.float32)
+    if len(roi_ids) > 0:
+      nbr_sum = np.zeros_like(verts_m)
+      nbr_cnt = np.zeros(len(verts_m), dtype=np.float32)
+      f_arr = np.asarray(faces_m, dtype=np.int64)
+      for a, b in ((0, 1), (1, 2), (2, 0), (1, 0), (2, 1), (0, 2)):
+        np.add.at(nbr_sum, f_arr[:, a], verts_m[f_arr[:, b]])
+        np.add.at(nbr_cnt, f_arr[:, a], 1.0)
+      nbr_mean = nbr_sum[roi_ids] / np.maximum(nbr_cnt[roi_ids, None], 1.0)
+      concavity = np.sum((nbr_mean - verts_m[roi_ids]) * vn[roi_ids], axis=1)
+      is_cand = (concavity > 0.00015) & (np.abs(verts_m[roi_ids, 0] - xc) > 0.003)
+      cand_ids = roi_ids[is_cand]
+      cand_v[cand_ids] = 1.0
+      l_c = cand_ids[verts_m[cand_ids, 0] < xc]
+      r_c = cand_ids[verts_m[cand_ids, 0] >= xc]
+      l_mm = np.mean((verts_m[l_c] - nostril_ctr) * 1000.0, axis=0) if len(l_c) > 0 else np.zeros(3)
+      r_mm = np.mean((verts_m[r_c] - nostril_ctr) * 1000.0, axis=0) if len(r_c) > 0 else np.zeros(3)
+      print(
+          f"[reconstructor] Nostril concavity candidates: L={len(l_c)} (mm={l_mm.round(1).tolist()}) "
+          f"R={len(r_c)} (mm={r_mm.round(1).tolist()})"
+      )
+
+    # Project candidate vertices via barycentric weights onto UV texels & apply |x| union symmetry
+    cav_score = (
+        bw0 * cand_v[tris_hit[:, 0]]
+        + bw1 * cand_v[tris_hit[:, 1]]
+        + bw2 * cand_v[tris_hit[:, 2]]
+    )
+    nostril_cav_raw = (cav_score > 0.35) & (np.abs(pts_uv[:, 0] - xc) > 0.003)
+    if np.any(nostril_cav_raw):
       cav_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
-      cav_mask[ys[nostril_cav], xs[nostril_cav]] = 255
+      cav_mask[ys[nostril_cav_raw], xs[nostril_cav_raw]] = 255
+      # |x| symmetry union in UV (mirror horizontally around UV center)
+      cav_mask = cv2.bitwise_or(cav_mask, cv2.flip(cav_mask, 1))
       cav_mask = cv2.morphologyEx(cav_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-      l_area = int(np.sum((cav_mask > 0) & (xs_grid < tex_size * 0.5))) if "xs_grid" in locals() else int(np.sum(nostril_cav & (pts_uv[:, 0] < nostril_ctr[0])))
-      r_area = int(np.sum(nostril_cav & (pts_uv[:, 0] >= nostril_ctr[0])))
+      l_area = int(np.sum(cav_mask[:, : tex_size // 2] > 0))
+      r_area = int(np.sum(cav_mask[:, tex_size // 2 :] > 0))
       area_diff_pct = (abs(l_area - r_area) / max(l_area, r_area, 1)) * 100.0
-      logger.info("Nostril cavity mask area L=%d R=%d diff=%.1f%%", l_area, r_area, area_diff_pct)
+      if area_diff_pct > 15.0:
+        print(f"[reconstructor] WARNING: Nostril mask L/R area diff={area_diff_pct:.1f}% > 15% (L={l_area}, R={r_area})")
+      else:
+        print(f"[reconstructor] Nostril mask area L={l_area} R={r_area} diff={area_diff_pct:.1f}%")
       cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (5, 5), 0))[:, :, None]
-      cav_tone = np.array([38.0, 30.0, 28.0], dtype=np.float32)[None, None, :]
+      cav_tone = (skin_median.astype(np.float32) * 0.35)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
+      try:
+        dbg_bgr = cv2.cvtColor(tex, cv2.COLOR_RGB2BGR)
+        overlay = dbg_bgr.copy()
+        overlay[cav_mask > 0] = (0, 0, 255)
+        dbg_out = cv2.addWeighted(overlay, 0.45, dbg_bgr, 0.55, 0)
+        dbg_path = Path(__file__).resolve().parent.parent / "nostril_debug.png"
+        cv2.imwrite(str(dbg_path), dbg_out)
+      except Exception:
+        pass
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     tex_mask[ys[hit], xs[hit]] = 255

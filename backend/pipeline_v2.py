@@ -327,6 +327,8 @@ def fit_geometry_v2(
             "obs_2d_t": torch.tensor(np.asarray(obs_2d_hd, dtype=np.float32), dtype=torch.float32, device=dev) if obs_2d_hd else None,
             "obs_w_t": torch.tensor(np.asarray(obs_w, dtype=np.float32), dtype=torch.float32, device=dev) if obs_w else None,
             "sil_t": torch.tensor(sil_pts, dtype=torch.float32, device=dev) if sil_pts is not None else None,
+            "lms_hd": lms_hd if has_lms else None,
+            "yaw_deg": float(info.yaw_deg) if has_lms else 99.0,
             "scale_norm": float(max(oh, ow)),
         })
 
@@ -491,58 +493,7 @@ def fit_geometry_v2(
         stage1_np = verts_stage1.cpu().numpy().astype(np.float64)
         stage2_np = (verts_stage1 + offset_nose * nose_freedom_t).cpu().numpy().astype(np.float64)
 
-    # 3) Measure frontal alar/cheek width ratio (MediaPipe 129,358 / 234,454) & lower-nose/bridge ratio
-    alar_ratio_obs = None
-    alar_ratio_model = None
-    lower_bridge_ratio = None
-    alar_x_scale = 1.0
-    nose_freedom_np = nose_freedom_t.detach().cpu().numpy().reshape(-1)
-    nose_mask_bool = nose_freedom_np > 0.35
-    if np.any(nose_mask_bool):
-        ny_vals = stage2_np[nose_mask_bool, 1]
-        y_mid = float(np.median(ny_vals))
-        lower_m = nose_mask_bool & (stage2_np[:, 1] <= y_mid)
-        upper_m = nose_mask_bool & (stage2_np[:, 1] > y_mid)
-        if np.any(lower_m) and np.any(upper_m):
-            w_lower = float(np.max(stage2_np[lower_m, 0]) - np.min(stage2_np[lower_m, 0]))
-            w_bridge = float(np.max(stage2_np[upper_m, 0]) - np.min(stage2_np[upper_m, 0]))
-            if w_bridge > 1e-4:
-                lower_bridge_ratio = w_lower / w_bridge
-
-    for c in cam_data:
-        if c.get("obs_2d_t") is not None and c.get("mp_pts") is not None and abs(float(c.get("yaw_deg", 99.0))) < 18.0:
-            mp_pts = c["mp_pts"]
-            if len(mp_pts) > 454:
-                w_alar_obs = float(np.linalg.norm(mp_pts[129, :2] - mp_pts[358, :2]))
-                w_cheek_obs = float(np.linalg.norm(mp_pts[234, :2] - mp_pts[454, :2]))
-                if w_cheek_obs > 1e-3 and w_alar_obs > 1e-3:
-                    alar_ratio_obs = w_alar_obs / w_cheek_obs
-                    nose_x = stage2_np[nose_mask_bool, 0]
-                    w_alar_mod = float(np.max(nose_x) - np.min(nose_x)) if len(nose_x) > 0 else 0.0
-                    w_cheek_mod = float(np.max(stage2_np[:, 0]) - np.min(stage2_np[:, 0]))
-                    if w_cheek_mod > 1e-4 and w_alar_mod > 1e-4:
-                        alar_ratio_model = w_alar_mod / w_cheek_mod
-                        rel_diff = (alar_ratio_model - alar_ratio_obs) / alar_ratio_obs
-                        if rel_diff >= 0.04:
-                            alar_x_scale = float(np.clip(1.0 - min(rel_diff, 0.10), 0.90, 1.0))
-                            # Apply X narrowing ONLY on lower nose (subnasale to tip/alar), smoothstep falloff
-                            y_lo = float(np.min(stage2_np[nose_mask_bool, 1]))
-                            y_hi = float(np.percentile(stage2_np[nose_mask_bool, 1], 55))
-                            t_y = np.clip((y_hi - stage2_np[:, 1]) / max(y_hi - y_lo, 1e-4), 0.0, 1.0)
-                            lower_w = t_y * t_y * (3.0 - 2.0 * t_y)
-                            stage2_np[:, 0] *= (1.0 - nose_freedom_np * lower_w * (1.0 - alar_x_scale))
-                            logger.info(
-                                "Alar gate PASSED (rel_diff=%.3f >= 0.04): obs=%.4f mod=%.4f lower/bridge=%.3f scale=%.4f",
-                                rel_diff, alar_ratio_obs, alar_ratio_model, lower_bridge_ratio or 0.0, alar_x_scale,
-                            )
-                        else:
-                            logger.info(
-                                "Alar gate SKIPPED (rel_diff=%.3f < 0.04): obs=%.4f mod=%.4f lower/bridge=%.3f",
-                                rel_diff, alar_ratio_obs, alar_ratio_model, lower_bridge_ratio or 0.0,
-                            )
-            break
-
-    # Mandatory mesh safety check (fallback to Stage-1 fitted identity, NEVER to mean template)
+    # 3) Mandatory mesh safety check on Stage-2 BEFORE alar narrowing
     ok_mesh, reason, mesh_stats = validate_mesh_integrity(stage2_np, stage1_np, flame["faces"], edge_u, edge_v)
     safety_fallback = False
     if not ok_mesh:
@@ -551,6 +502,47 @@ def fit_geometry_v2(
         safety_fallback = True
     else:
         fitted_verts = stage2_np
+
+    # 4) Frontal alar/eye-outer ratio measurement & lower-nose X narrowing (skip narrowing if integrity fails)
+    alar_obs = None
+    alar_model = None
+    rel_diff = None
+    alar_x_scale = 1.0
+    nose_freedom_np = nose_freedom_t.detach().cpu().numpy().reshape(-1)
+    frontal_cands = [c for c in cam_data if c.get("lms_hd") is not None and abs(float(c.get("yaw_deg", 99.0))) < 18.0]
+    if frontal_cands:
+        best_f = min(frontal_cands, key=lambda c: abs(float(c["yaw_deg"])))
+        L = best_f["lms_hd"]
+        if len(L) > 331:
+            w_alar_obs = float(np.linalg.norm(L[331, :2] - L[102, :2]))
+            w_eye_obs = float(np.linalg.norm(L[263, :2] - L[33, :2]))
+            w_alar_mod = float(abs(fitted_verts[3831, 0] - fitted_verts[3627, 0]))
+            w_eye_mod = float(abs(fitted_verts[1033, 0] - fitted_verts[2382, 0]))
+            if w_eye_obs > 1e-3 and w_eye_mod > 1e-4:
+                alar_obs = w_alar_obs / w_eye_obs
+                alar_model = w_alar_mod / w_eye_mod
+                rel_diff = (alar_model - alar_obs) / max(alar_obs, 1e-6)
+                if rel_diff >= 0.04:
+                    cand_scale = float(np.clip(1.0 - min(rel_diff, 0.10), 0.90, 1.0))
+                    nose_mask_bool = nose_freedom_np > 0.35
+                    y_lo = float(np.min(fitted_verts[nose_mask_bool, 1]))
+                    y_hi = float(np.percentile(fitted_verts[nose_mask_bool, 1], 55))
+                    t_y = np.clip((y_hi - fitted_verts[:, 1]) / max(y_hi - y_lo, 1e-4), 0.0, 1.0)
+                    lower_w = t_y * t_y * (3.0 - 2.0 * t_y)
+                    x_mid = 0.5 * (fitted_verts[3831, 0] + fitted_verts[3627, 0])
+                    narrowed = fitted_verts.copy()
+                    narrowed[:, 0] = x_mid + (fitted_verts[:, 0] - x_mid) * (1.0 - nose_freedom_np * lower_w * (1.0 - cand_scale))
+                    ok_n, reason_n, stats_n = validate_mesh_integrity(narrowed, stage1_np, flame["faces"], edge_u, edge_v)
+                    if ok_n:
+                        fitted_verts = narrowed
+                        alar_x_scale = cand_scale
+                        mesh_stats = stats_n
+                    else:
+                        print(f"[pipeline_v2] Alar narrowing skipped (mesh integrity failed: {reason_n})")
+                print(
+                    f"[pipeline_v2] Alar check: obs={alar_obs:.4f} mod={alar_model:.4f} "
+                    f"rel_diff={rel_diff:.4f} scale={alar_x_scale:.4f}"
+                )
 
     # Package optimized camera poses and per-view reprojection metrics
     cam_poses_out: List[dict] = []
@@ -599,9 +591,9 @@ def fit_geometry_v2(
         "mean_profile_sil_px": round(float(np.mean(sil_errs)), 2) if sil_errs else None,
         "safety_fallback": safety_fallback,
         "safety_reason": reason,
-        "alar_cheek_ratio_obs": round(alar_ratio_obs, 4) if alar_ratio_obs is not None else None,
-        "alar_cheek_ratio_model": round(alar_ratio_model, 4) if alar_ratio_model is not None else None,
-        "lower_nose_bridge_ratio": round(lower_bridge_ratio, 4) if lower_bridge_ratio is not None else None,
+        "alar_obs": round(alar_obs, 4) if alar_obs is not None else None,
+        "alar_model": round(alar_model, 4) if alar_model is not None else None,
+        "rel_diff": round(rel_diff, 4) if rel_diff is not None else None,
         "alar_x_scale": round(alar_x_scale, 4),
         "mesh_stats": mesh_stats,
     }
