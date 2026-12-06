@@ -53,23 +53,23 @@ interface OverlaySnapshot {
 }
 
 function addClinicalLights(scene: THREE.Scene): void {
-  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.66);
+  const hemi = new THREE.HemisphereLight(0xfffaf5, 0xd8dde6, 0.42);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xfff8f0, 1.04);
+  const keyLight = new THREE.DirectionalLight(0xfff8f0, 0.68);
   keyLight.position.set(1.3, 1.5, 2.2);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xf3f7fc, 0.64);
+  const fillLight = new THREE.DirectionalLight(0xf3f7fc, 0.36);
   fillLight.position.set(-1.6, 0.35, 1.55);
   scene.add(fillLight);
 
   // Soft lower bounce light illuminates nostrils, columella & subnasale in Alt (Basal) view
-  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.3);
+  const basalFill = new THREE.DirectionalLight(0xfff5eb, 0.2);
   basalFill.position.set(0.0, -1.6, 1.7);
   scene.add(basalFill);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.42);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.3);
   rimLight.position.set(0, 1.4, -2.0);
   scene.add(rimLight);
 }
@@ -171,7 +171,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0;
+    renderer.toneMappingExposure = 0.86;
     renderer.autoClear = false;
     renderer.domElement.className = 'three-canvas';
     container.appendChild(renderer.domElement);

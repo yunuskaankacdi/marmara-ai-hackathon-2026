@@ -575,6 +575,7 @@ def fit_geometry_v2(
                 du, dv = float(target_iris[0] - uv_p[0]), float(target_iris[1] - uv_p[1])
                 d_cam = np.array([du * pc_p[2] / fc, dv * pc_p[2] / fc, 0.0], dtype=np.float64)
                 d_world = Rf.T @ d_cam
+                d_world[2] = 0.0  # Keep eyeball Z depth fixed so it never pokes forward into eyelids
                 shift_m = float(np.linalg.norm(d_world))
 
                 # Gaze rotation toward camera optical axis (-Z in cam -> Rf.T @ [0,0,-1], forward is Rf.T @ [0,0,-1] or toward cam)
@@ -599,14 +600,14 @@ def fit_geometry_v2(
                 else:
                     ev_new = ev + d_world
 
-                # Eyelid penetration check: compare min skin distance before vs after (relative check)
+                # Eyelid penetration check: ensure front eyelid skin doesn't get closer by > 2.2mm or < 4.5mm
                 ctr_new = ev_new.mean(axis=0)
-                near_b = skin_pts[(np.linalg.norm(skin_pts - ctr, axis=1) < 0.025) & (skin_pts[:, 2] > ctr[2])]
-                near_a = skin_pts[(np.linalg.norm(skin_pts - ctr_new, axis=1) < 0.025) & (skin_pts[:, 2] > ctr_new[2])]
+                near_b = skin_pts[(np.linalg.norm(skin_pts - ctr, axis=1) < 0.025) & (skin_pts[:, 2] > ctr[2] + 0.002)]
+                near_a = skin_pts[(np.linalg.norm(skin_pts - ctr_new, axis=1) < 0.025) & (skin_pts[:, 2] > ctr_new[2] + 0.002)]
                 if len(near_b) > 0 and len(near_a) > 0:
                     min_d_b = float(np.min(np.linalg.norm(near_b - ctr, axis=1)))
                     min_d_a = float(np.min(np.linalg.norm(near_a - ctr_new, axis=1)))
-                    if min_d_a < (min_d_b - 0.0012):
+                    if min_d_a < min(min_d_b - 0.0022, 0.0045):
                         print(f"[pipeline_v2] Eye {side_name} translation reverted (penetration: {min_d_b*1000:.2f}->{min_d_a*1000:.2f}mm)")
                         continue
 
