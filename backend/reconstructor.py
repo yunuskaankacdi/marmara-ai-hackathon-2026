@@ -1315,13 +1315,21 @@ class KatanReconstructor:
       cav_tone = (skin_median.astype(np.float32) * 0.26)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
-    # Clean eyeball sclera outside iris for ALL eyeball pixels (both hit and unhit)
+    # Natural eyeball sclera handling: preserve photographed iris & shaded sclera,
+    # remove hard boolean pink_bleed cutoff and overly bright flat white on lower half.
     eb_verts_l = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] > 0]
     eb_verts_r = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] < 0]
-    sclera_nat = np.array([205.0, 198.0, 195.0], dtype=np.float32)
+
+    # Match sclera brightness to photo lighting (skin_median) instead of flat [205, 198, 195]
+    skin_lum = float(np.mean(skin_median))
+    scl_base = np.clip(skin_lum * 1.08, 135.0, 178.0)
+    sclera_nat = np.array([scl_base * 1.01, scl_base * 0.99, scl_base * 0.98], dtype=np.float32)
+
+    # Unhit eyeball pixels (behind eyelids): shaded socket tone so no bright white leaks
     eye_unhit = is_eyeball_tri & (~hit)
     if np.any(eye_unhit):
-      tex[ys[eye_unhit], xs[eye_unhit]] = sclera_nat.astype(np.uint8)
+      tex[ys[eye_unhit], xs[eye_unhit]] = (sclera_nat * 0.65).astype(np.uint8)
+
     eye_hit = is_eyeball_tri & hit
     if np.any(eye_hit):
       epx = tex[ys[eye_hit], xs[eye_hit]].astype(np.float32)
@@ -1336,17 +1344,18 @@ class KatanReconstructor:
         dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
         cos_ang = np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)
         ang_deg = np.degrees(np.arccos(cos_ang))
-        # Real human iris subtends ~25 deg; fade 24..30 deg to clean sclera
-        scl_w = np.clip((ang_deg - 24.0) / 6.0, 0.0, 1.0)
+
+        # Keep photographed iris & visible sclera intact up to 38 deg; only fade far periphery (38..52 deg)
+        scl_w = np.clip((ang_deg - 38.0) / 14.0, 0.0, 1.0)
         scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
-        # Subtle upper-lid shadow on top edge so no white specks leak along upper lashes
-        top_sh = np.clip((e_pts[side_cond, 1] - (ctr_eb[1] + 0.003)) / 0.005, 0.0, 1.0)[:, None]
-        scl_target = sclera_nat[None, :] * (1.0 - 0.45 * top_sh)
+
+        # Subtle eyelid shadow on BOTH upper and lower rims so lower sclera never glows white
+        top_sh = np.clip((e_pts[side_cond, 1] - (ctr_eb[1] + 0.0025)) / 0.0055, 0.0, 1.0)[:, None]
+        bot_sh = np.clip(((ctr_eb[1] - 0.0030) - e_pts[side_cond, 1]) / 0.0055, 0.0, 1.0)[:, None]
+        lid_ao = 1.0 - 0.42 * top_sh - 0.28 * bot_sh
+
+        scl_target = sclera_nat[None, :] * lid_ao
         epx_side = epx[side_cond] * (1.0 - scl_w) + scl_target * scl_w
-        # Clean pink lower-eyelid crescent bleed inside lower iris edge without touching dark iris
-        pink_bleed = (e_pts[side_cond, 1] < (ctr_eb[1] - 0.0005)) & ((epx_side[:, 0] - epx_side[:, 2]) > 18.0) & (epx_side.mean(axis=1) > 85.0)
-        if np.any(pink_bleed):
-          epx_side[pink_bleed] = sclera_nat[None, :]
         epx[side_cond] = epx_side
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
