@@ -1211,8 +1211,9 @@ class KatanReconstructor:
         best_feat_w[better_feat] = w[better_feat[valid]]
         best_feat_rgb[better_feat] = sampled_rgb[better_feat[valid]]
 
-    # Multi-band (2-band Laplacian) blend: smooth low-freq tone across views + crisp best-view high-freq detail
-    # Eyes, eyebrows, and lips (el_smooth > 0.25) strictly lock to single best view (zero ghosting)
+    # Multi-band (4-level Laplacian pyramid) blend: smooth multi-scale tone + crisp best-view detail
+    k_s = max(1, int(round(tex_size / 1024.0)))
+    k_odd = lambda n: (n * k_s) | 1
     tex_avg = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     tex_best = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     hit = accum_low_w > 1e-6
@@ -1221,15 +1222,38 @@ class KatanReconstructor:
     ).astype(np.float32)
     tex_best[ys[hit], xs[hit]] = np.clip(best_high_rgb[hit], 0, 255).astype(np.float32)
 
-    low_avg = cv2.GaussianBlur(tex_avg, (17, 17), 0)
-    low_best = cv2.GaussianBlur(tex_best, (17, 17), 0)
-    high_best = tex_best - low_best
-    tex_lap = np.clip(low_avg + 0.85 * high_best, 0, 255)
+    detail_w = np.full((tex_size, tex_size, 1), 0.85, dtype=np.float32)
+    neck_fade = np.clip((pts_uv[:, 1] + 0.055) / 0.035, 0.0, 1.0).astype(np.float32)
+    nostril_fade = (1.0 - 0.70 * np.exp(-2.0 * (d_nostril ** 2))).astype(np.float32)
+    detail_w[ys, xs, 0] = 0.85 * neck_fade * nostril_fade
+    neck_smooth_w = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
+    neck_smooth_w[ys, xs, 0] = (1.0 - neck_fade)
 
-    # Single-best-view lock on eyes, eyebrows & lips with 6-10 px feather; lock eyeball 100% to tex_best
+    gp_avg, gp_best, gp_dw = [tex_avg], [tex_best], [detail_w]
+    for _ in range(4):
+      gp_avg.append(cv2.pyrDown(gp_avg[-1]))
+      gp_best.append(cv2.pyrDown(gp_best[-1]))
+      dw_dn = cv2.pyrDown(gp_dw[-1][:, :, 0])[:, :, None]
+      gp_dw.append(dw_dn)
+
+    tex_pyr = gp_avg[-1]
+    band_weights = (0.35, 0.55, 0.75, 1.0)
+    for lvl in range(3, -1, -1):
+      up_avg = cv2.pyrUp(gp_avg[lvl + 1], dstsize=(gp_avg[lvl].shape[1], gp_avg[lvl].shape[0]))
+      up_best = cv2.pyrUp(gp_best[lvl + 1], dstsize=(gp_best[lvl].shape[1], gp_best[lvl].shape[0]))
+      up_pyr = cv2.pyrUp(tex_pyr, dstsize=(gp_avg[lvl].shape[1], gp_avg[lvl].shape[0]))
+      lap_avg = gp_avg[lvl] - up_avg
+      lap_best = gp_best[lvl] - up_best
+      alpha_b = gp_dw[lvl] * band_weights[lvl]
+      tex_pyr = up_pyr + lap_avg * (1.0 - alpha_b) + lap_best * alpha_b
+
+    low_neck = cv2.GaussianBlur(tex_avg, (k_odd(65), k_odd(65)), 0)
+    tex_lap = np.clip(tex_pyr * (1.0 - neck_smooth_w) + low_neck * neck_smooth_w, 0, 255)
+
+    # Single-best-view lock on eyes, eyebrows & lips with scaled feather; lock eyeball 100% to tex_best
     feat_lock = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
     feat_lock[ys[hit], xs[hit], 0] = np.clip((el_smooth[hit] - 0.20) / 0.25, 0.0, 1.0).astype(np.float32)
-    feat_lock[:, :, 0] = cv2.GaussianBlur(feat_lock[:, :, 0], (15, 15), 0)
+    feat_lock[:, :, 0] = cv2.GaussianBlur(feat_lock[:, :, 0], (k_odd(15), k_odd(15)), 0)
     feat_lock[ys[is_eyeball_tri & hit], xs[is_eyeball_tri & hit], 0] = 1.0
     tex = np.clip(
         tex_best * feat_lock + tex_lap * (1.0 - feat_lock), 0, 255
@@ -1272,8 +1296,8 @@ class KatanReconstructor:
       cav_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
       cav_mask[ys[nostril_cav_raw], xs[nostril_cav_raw]] = 255
       cav_mask = cv2.bitwise_or(cav_mask, cv2.flip(cav_mask, 1))
-      cav_mask = cv2.morphologyEx(cav_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-      cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (5, 5), 0))[:, :, None]
+      cav_mask = cv2.morphologyEx(cav_mask, cv2.MORPH_CLOSE, np.ones((k_odd(5), k_odd(5)), np.uint8))
+      cav_feather = (cv2.GaussianBlur(cav_mask.astype(np.float32) / 255.0, (k_odd(5), k_odd(5)), 0))[:, :, None]
       cav_tone = (skin_median.astype(np.float32) * 0.26)[None, None, :]
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
@@ -1342,7 +1366,7 @@ class KatanReconstructor:
     )
 
     closed_mask = cv2.morphologyEx(
-        tex_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)
+        tex_mask, cv2.MORPH_CLOSE, np.ones((k_odd(9), k_odd(9)), np.uint8)
     )
     pinholes = cv2.subtract(closed_mask, tex_mask)
     skin_pinholes = cv2.bitwise_and(
@@ -1370,7 +1394,7 @@ class KatanReconstructor:
         tex[feat_holes > 0] = inpainted_feat[feat_holes > 0]
         tex_mask = cv2.bitwise_or(tex_mask, feat_holes)
 
-    clean_mask = cv2.erode(tex_mask, np.ones((9, 9), np.uint8))
+    clean_mask = cv2.erode(tex_mask, np.ones((k_odd(9), k_odd(9)), np.uint8))
     if not np.any(clean_mask > 0):
       clean_mask = tex_mask
 
@@ -1384,7 +1408,7 @@ class KatanReconstructor:
         voronoi_src_mask == 0, return_distances=True, return_indices=True
     )
     extrap_rgb = tex[nearest_y, nearest_x]
-    extrap_smooth = cv2.GaussianBlur(extrap_rgb, (121, 121), 0).astype(
+    extrap_smooth = cv2.GaussianBlur(extrap_rgb, (k_odd(121), k_odd(121)), 0).astype(
         np.float32
     )
 
@@ -1462,8 +1486,8 @@ class KatanReconstructor:
     z3d_map = np.full((tex_size, tex_size), -0.05, dtype=np.float32)
     y3d_map[ys, xs] = pts_uv[:, 1].astype(np.float32)
     z3d_map[ys, xs] = pts_uv[:, 2].astype(np.float32)
-    y3d_map = cv2.GaussianBlur(y3d_map, (25, 25), 0)
-    z3d_map = cv2.GaussianBlur(z3d_map, (25, 25), 0)
+    y3d_map = cv2.GaussianBlur(y3d_map, (k_odd(25), k_odd(25)), 0)
+    z3d_map = cv2.GaussianBlur(z3d_map, (k_odd(25), k_odd(25)), 0)
 
     # Low-frequency neck gradient (-5% to -8% brightness downward) starting BELOW chin/jawline (-0.062)
     neck_depth = np.clip((-0.064 - y3d_map) / 0.055, 0.0, 1.0)[..., None]
@@ -1480,7 +1504,7 @@ class KatanReconstructor:
         + skin_bg[None, None, :] * (1.0 - hair_factor)
     ).astype(np.float32)
 
-    extrap_weight = np.exp(-((dist_out.astype(np.float32) / 34.0) ** 1.3))[
+    extrap_weight = np.exp(-((dist_out.astype(np.float32) / (34.0 * k_s)) ** 1.3))[
         ..., None
     ]
     extrap_weight[z3d_map < -0.025] = 0.0
@@ -1489,7 +1513,7 @@ class KatanReconstructor:
     dist_in = cv2.distanceTransform(clean_mask, cv2.DIST_L2, 5).astype(
         np.float32
     )
-    alpha = np.clip(dist_in / 32.0, 0.0, 1.0)[..., None]
+    alpha = np.clip(dist_in / (32.0 * k_s), 0.0, 1.0)[..., None]
     # Never let outer_fill (skin/brown) bleed onto ANY eyeball UV island pixel (hit or unhit)
     alpha[ys[is_eyeball_tri], xs[is_eyeball_tri], 0] = 1.0
     face_comp = tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha)
@@ -1620,7 +1644,7 @@ class KatanReconstructor:
         s_align,
         r_align,
         t_align,
-        tex_size=1024,
+        tex_size=2048,
         num_still_views=num_still_views,
         slot_names=used_slot_names,
     )

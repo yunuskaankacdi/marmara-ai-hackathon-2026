@@ -349,7 +349,9 @@ def fit_geometry_v2(
         ]
     )
 
-    for _ in range(95):
+    sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt1, T_max=160, eta_min=1e-4)
+
+    for _ in range(160):
         opt1.zero_grad()
         verts = (
             v_tpl_t
@@ -403,6 +405,7 @@ def fit_geometry_v2(
         loss = 9.0 * loss_lm3 + 22.0 * loss_chamfer + 35.0 * loss_2d + 28.0 * loss_sil + loss_reg
         loss.backward()
         opt1.step()
+        sched1.step()
         with torch.no_grad():
             beta.clamp_(-3.0, 3.0)
             expr.clamp_(-2.0, 2.0)
