@@ -698,6 +698,7 @@ class KatanReconstructor:
       tex_size: int = 1536,
       num_still_views: Optional[int] = None,
       slot_names: Optional[List[str]] = None,
+      debug_out_dir: Optional[Path] = None,
   ) -> Image.Image:
     """Rasterize UV triangles and blend HD input photos by surface visibility angle."""
     v0 = verts_m[faces[:, 0]]
@@ -784,6 +785,8 @@ class KatanReconstructor:
 
     accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
     accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
+    best_cam_idx = np.full((len(pts_uv),), -1, dtype=np.int32)
+    best_cam_w = np.zeros((len(pts_uv),), dtype=np.float64)
 
     eye_l_ctr = 0.5 * (verts_m[1033] + verts_m[2119]) + np.array(
         [0.0, 0.005, 0.0]
@@ -1048,8 +1051,9 @@ class KatanReconstructor:
 
       iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
       iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
+      occ_ramp = np.where(el_smooth > 0.20, 0.005, 0.012)
       occ_w = np.clip(
-          (depth_min[iv_sq, iu_sq] + 0.0075 - z_cam) / 0.005, 0.0, 1.0
+          (depth_min[iv_sq, iu_sq] + 0.0075 - z_cam) / occ_ramp, 0.0, 1.0
       )
       not_occluded = occ_w > 0.02
 
@@ -1116,12 +1120,36 @@ class KatanReconstructor:
           cam_med = np.median(cam_full[overlap], axis=0)
           gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.72, 1.42)
           sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
+          # Low-frequency spatial color/exposure harmonization across overlap (preserves cheek pores)
+          cam_full[valid] = sampled_rgb
+          diff_grid = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+          ov_grid = np.zeros((tex_size, tex_size), dtype=np.float32)
+          diff_grid[ys[overlap], xs[overlap]] = (
+              ref_rgb_full[overlap] - cam_full[overlap]
+          ).astype(np.float32)
+          ov_grid[ys[overlap], xs[overlap]] = 1.0
+          k_lf = max(31, (tex_size // 16) | 1)
+          diff_blur = cv2.GaussianBlur(diff_grid, (k_lf, k_lf), 0)
+          ov_blur = cv2.GaussianBlur(ov_grid, (k_lf, k_lf), 0)
+          lf_delta = np.clip(
+              diff_blur[ys[valid], xs[valid]]
+              / np.maximum(ov_blur[ys[valid], xs[valid], None], 1e-3),
+              -42.0,
+              42.0,
+          )
+          lf_conf = np.clip(ov_blur[ys[valid], xs[valid], None] * 2.5, 0.0, 1.0)
+          sampled_rgb = np.clip(
+              sampled_rgb + lf_delta * lf_conf, 0.0, 255.0
+          )
 
       frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
       video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
       eff_cos = np.maximum(cos_theta[valid], 0.0)
+      cos_ramp = np.clip((eff_cos - cos_min) / 0.14, 0.0, 1.0)
+      cos_ramp = cos_ramp * cos_ramp * (3.0 - 2.0 * cos_ramp)
       w = (
-          (eff_cos**3.0)
+          (eff_cos**2.6)
+          * cos_ramp
           * frontal_boost
           * video_factor
           * hull_w[valid]
@@ -1150,6 +1178,11 @@ class KatanReconstructor:
         )
       accum_rgb[valid] += sampled_rgb * w[:, None]
       accum_w[valid] += w
+      v_better = w > best_cam_w[valid]
+      if np.any(v_better):
+        v_indices = np.where(valid)[0][v_better]
+        best_cam_w[v_indices] = w[v_better]
+        best_cam_idx[v_indices] = int(idx_cam)
 
     tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
     hit = accum_w > 1e-6
@@ -1354,6 +1387,41 @@ class KatanReconstructor:
     final_rgb = np.clip(
         tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha), 0, 255
     ).astype(np.uint8)
+
+    if os.getenv("KATAN_TEX_DEBUG", "0") == "1" and debug_out_dir is not None:
+      debug_out_dir.mkdir(parents=True, exist_ok=True)
+      prov_ids = np.full((tex_size, tex_size), -1, dtype=np.int32)
+      prov_ids[ys, xs] = best_cam_idx
+      np.save(debug_out_dir / "texture_provenance_ids.npy", prov_ids)
+      palette = np.array(
+          [
+              [46, 204, 113],
+              [52, 152, 219],
+              [231, 76, 60],
+              [241, 196, 15],
+              [155, 89, 182],
+              [230, 126, 34],
+              [26, 188, 156],
+              [236, 112, 99],
+          ],
+          dtype=np.uint8,
+      )
+      prov_vis = np.full((tex_size, tex_size, 3), 36, dtype=np.uint8)
+      valid_prov = prov_ids >= 0
+      prov_vis[valid_prov] = palette[prov_ids[valid_prov] % len(palette)]
+      Image.fromarray(prov_vis, mode="RGB").save(
+          debug_out_dir / "texture_provenance.png"
+      )
+      legend = {
+          int(i): (
+              slot_names[i]
+              if slot_names is not None and i < len(slot_names)
+              else f"view_{i}"
+          )
+          for i in range(len(orig_bgr_list))
+      }
+      print(f"[KATAN_TEX_DEBUG] saved provenance map -> {debug_out_dir} | {legend}")
+
     return Image.fromarray(final_rgb, mode="RGB")
 
   def reconstruct(
@@ -1451,6 +1519,7 @@ class KatanReconstructor:
         tex_size=1024,
         num_still_views=num_still_views,
         slot_names=used_slot_names,
+        debug_out_dir=out_dir,
     )
     morphs = compute_nose_morph_targets(aligned_verts_m)
     out_dir.mkdir(parents=True, exist_ok=True)
