@@ -1316,11 +1316,11 @@ class KatanReconstructor:
       tex = np.clip(tex.astype(np.float32) * (1.0 - cav_feather) + cav_tone * cav_feather, 0, 255).astype(np.uint8)
 
     # Natural eyeball sclera handling: preserve photographed iris & shaded sclera,
-    # remove hard boolean pink_bleed cutoff and overly bright flat white on lower half.
+    # and softly neutralize lower-eyelid pink skin bleed without hard edges.
     eb_verts_l = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] > 0]
     eb_verts_r = verts_m[np.arange(3931, len(verts_m))][verts_m[3931:, 0] < 0]
 
-    # Match sclera brightness to photo lighting (skin_median) instead of flat [205, 198, 195]
+    # Match sclera brightness to photo lighting (skin_median)
     skin_lum = float(np.mean(skin_median))
     scl_base = np.clip(skin_lum * 1.08, 135.0, 178.0)
     sclera_nat = np.array([scl_base * 1.01, scl_base * 0.99, scl_base * 0.98], dtype=np.float32)
@@ -1356,6 +1356,20 @@ class KatanReconstructor:
 
         scl_target = sclera_nat[None, :] * lid_ao
         epx_side = epx[side_cond] * (1.0 - scl_w) + scl_target * scl_w
+
+        # Soft pink/skin bleed removal on lower eyeball rim (feathered, protects dark iris)
+        lum = epx_side.mean(axis=1)
+        rb_diff = epx_side[:, 0] - epx_side[:, 2]
+        low_w = np.clip(((ctr_eb[1] - 0.0012) - e_pts[side_cond, 1]) / 0.0040, 0.0, 1.0)
+        low_w = low_w * low_w * (3.0 - 2.0 * low_w)
+        lum_w = np.clip((lum - 85.0) / 35.0, 0.0, 1.0)
+        lum_w = lum_w * lum_w * (3.0 - 2.0 * lum_w)
+        pink_w = np.clip((rb_diff - 12.0) / 18.0, 0.0, 1.0)
+        pink_w = pink_w * pink_w * (3.0 - 2.0 * pink_w)
+
+        bleed_w = (low_w * lum_w * pink_w)[:, None]
+        epx_side = epx_side * (1.0 - bleed_w) + (scl_target * 0.92) * bleed_w
+
         epx[side_cond] = epx_side
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
