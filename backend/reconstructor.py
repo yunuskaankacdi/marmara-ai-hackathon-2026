@@ -672,14 +672,27 @@ class KatanReconstructor:
       )
       keep_hair = cv2.GaussianBlur(keep_u8.astype(np.float32) / 255.0, (7, 7), 0)
 
-    # Combine core face mask (feathering across temples) with validated hair envelope
-    dist_core = cv2.distanceTransform(face_core_ds, cv2.DIST_L2, 5)
+    # Erode core face polygon by a few pixels to eliminate white wall / collar background leaks
+    face_core_eroded = cv2.erode(face_core_ds, np.ones((5, 5), np.uint8))
+    if not np.any(face_core_eroded > 0):
+      face_core_eroded = face_core_ds
+
+    # Reject neutral bright white/gray wall pixels inside neck/jaw silhouette edges
+    core_rgb = small_rgb
+    lum_all = core_rgb.mean(axis=2)
+    sat_all = core_rgb.max(axis=2) - core_rgb.min(axis=2)
+    skin_lum = float(skin_median_rgb.mean())
+    white_wall_leak = (lum_all > min(242.0, skin_lum + 42.0)) & (sat_all < 22.0)
+
+    # Combine eroded core face mask with validated hair envelope
+    dist_core = cv2.distanceTransform(face_core_eroded, cv2.DIST_L2, 5)
     feather_px = max(22.0, min(fw, fh) * 0.22 / ds)
     core_w = np.clip(dist_core / feather_px, 0.0, 1.0)
     core_w = core_w * core_w * (3.0 - 2.0 * core_w)
 
     combined_w = np.clip(np.maximum(core_w, keep_hair * 0.92), 0.0, 1.0)
-    valid_head_mask = (face_core_ds > 0) | (keep_hair > 0.15)
+    combined_w[white_wall_leak] = 0.0
+    valid_head_mask = ((face_core_eroded > 0) | (keep_hair > 0.15)) & (~white_wall_leak)
     return combined_w, valid_head_mask
 
   def _project_multiview_uv_texture(
@@ -782,8 +795,13 @@ class KatanReconstructor:
         0.5 * (tri_v_flame[:, 1] + tri_v_flame[:, 2]),
     ])
 
-    accum_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
-    accum_w = np.zeros((len(pts_uv),), dtype=np.float64)
+    accum_low_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
+    accum_low_w = np.zeros((len(pts_uv),), dtype=np.float64)
+    best_high_w = np.zeros((len(pts_uv),), dtype=np.float64)
+    best_high_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
+    best_feat_w = np.zeros((len(pts_uv),), dtype=np.float64)
+    best_feat_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
+    has_bottom_view = any(is_bottom_view_flags)
 
     eye_l_ctr = 0.5 * (verts_m[1033] + verts_m[2119]) + np.array(
         [0.0, 0.005, 0.0]
@@ -1054,7 +1072,8 @@ class KatanReconstructor:
       not_occluded = occ_w > 0.02
 
       is_frontal = (not is_bottom) and has_lms and (abs(info.yaw_deg) < 16.0)
-      cos_min = 0.16 if is_bottom else (0.18 if is_frontal else 0.22)
+      # Strict grazing-angle rejection (n·v >= 0.25) across skin to prevent nostril/eyelid smear
+      cos_min = 0.25
       in_bounds = (
           (z_cam > 0.05)
           & (u_hd >= 1.0)
@@ -1063,7 +1082,7 @@ class KatanReconstructor:
           & (v_hd < oh - 2.0)
       )
       face_valid = (
-          (cos_theta > cos_min)
+          (cos_theta >= cos_min)
           & in_bounds
           & inside_face_hull
           & above_collar
@@ -1074,7 +1093,7 @@ class KatanReconstructor:
           is_eyeball_tri
           & is_frontal
           & (idx_cam < still_cutoff)
-          & (cos_theta > 0.08)
+          & (cos_theta >= 0.08)
           & in_bounds
       )
       valid = face_valid | eyeball_valid
@@ -1094,6 +1113,20 @@ class KatanReconstructor:
       )
       sampled_bgr = sampled_grid[ys[valid], xs[valid]]
       sampled_rgb = sampled_bgr[:, ::-1].astype(np.float64)
+
+      # Reject bright neutral white/gray background/collar leaks on lower neck & jawline
+      neck_zone_v = pts_uv[valid, 1] < -0.032
+      if np.any(neck_zone_v):
+        lum_v = sampled_rgb.mean(axis=1)
+        sat_v = sampled_rgb.max(axis=1) - sampled_rgb.min(axis=1)
+        ref_lum = float(ref_skin_median.mean())
+        leak_v = neck_zone_v & (lum_v > min(238.0, ref_lum + 38.0)) & (sat_v < 24.0)
+        if np.any(leak_v):
+          valid_idx = np.where(valid)[0]
+          valid[valid_idx[leak_v]] = False
+          if not np.any(valid):
+            continue
+          sampled_rgb = sampled_rgb[~leak_v]
 
       is_primary_ref = False
       if ref_rgb_full is None and not is_bottom:
@@ -1117,6 +1150,8 @@ class KatanReconstructor:
           gain = np.clip(ref_med / np.maximum(cam_med, 15.0), 0.72, 1.42)
           sampled_rgb = np.clip(sampled_rgb * gain[None, :], 0.0, 255.0)
 
+      # Sharpness weight from input frame
+      sharp_w = float(np.clip(info.blur_score / 90.0, 0.55, 1.35))
       frontal_boost = 3.0 if is_primary_ref else (1.5 if is_frontal else 1.0)
       video_factor = 0.65 if idx_cam >= still_cutoff else 1.0
       eff_cos = np.maximum(cos_theta[valid], 0.0)
@@ -1124,37 +1159,67 @@ class KatanReconstructor:
           (eff_cos**3.0)
           * frontal_boost
           * video_factor
+          * sharp_w
           * hull_w[valid]
           * collar_w[valid]
           * occ_w[valid]
       )
 
       if is_bottom:
-        nostril_boost = 1.0 + 2.4 * np.exp(-1.2 * (d_nostril[valid] ** 2))
+        nostril_boost = 1.0 + 3.5 * np.exp(-1.5 * (d_nostril[valid] ** 2))
         eye_mouth_block = 1.0 - np.maximum.reduce([
             np.exp(-1.5 * (d_eye_l[valid] ** 2)),
             np.exp(-1.5 * (d_eye_r[valid] ** 2)),
             np.exp(-1.5 * (d_mouth[valid] ** 2)),
         ])
         w *= nostril_boost * np.clip(eye_mouth_block, 0.0, 1.0)
-      elif (
-          (not is_primary_ref)
-          and ref_is_frontal
-          and (ref_valid_mask is not None)
-      ):
-        w *= (
-            1.0
-            - 0.99
-            * el_smooth[valid]
-            * ref_valid_mask[valid].astype(np.float64)
-        )
-      accum_rgb[valid] += sampled_rgb * w[:, None]
-      accum_w[valid] += w
+      else:
+        if has_bottom_view:
+          # Suppress oblique/front views inside nostril cavity when bottom photo is provided
+          nostril_damp = 1.0 - 0.88 * np.exp(-1.8 * (d_nostril[valid] ** 2))
+          w *= np.clip(nostril_damp, 0.12, 1.0)
+        if (not is_primary_ref) and ref_is_frontal and (ref_valid_mask is not None):
+          w *= (
+              1.0
+              - 0.99
+              * el_smooth[valid]
+              * ref_valid_mask[valid].astype(np.float64)
+          )
 
-    tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
-    hit = accum_w > 1e-6
-    tex[ys[hit], xs[hit]] = np.clip(
-        accum_rgb[hit] / accum_w[hit, None], 0, 255
+      # Accumulate low-frequency color/exposure blend + track single-best-view for detail & eyes/brows/lips
+      accum_low_rgb[valid] += sampled_rgb * w[:, None]
+      accum_low_w[valid] += w
+      better_high = valid.copy()
+      better_high[valid] = w > best_high_w[valid]
+      if np.any(better_high):
+        best_high_w[better_high] = w[better_high[valid]]
+        best_high_rgb[better_high] = sampled_rgb[better_high[valid]]
+      better_feat = valid.copy()
+      better_feat[valid] = w > best_feat_w[valid]
+      if np.any(better_feat):
+        best_feat_w[better_feat] = w[better_feat[valid]]
+        best_feat_rgb[better_feat] = sampled_rgb[better_feat[valid]]
+
+    # Multi-band (2-band Laplacian) blend: smooth low-freq tone across views + crisp best-view high-freq detail
+    # Eyes, eyebrows, and lips (el_smooth > 0.25) strictly lock to single best view (zero ghosting)
+    tex_avg = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    tex_best = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    hit = accum_low_w > 1e-6
+    tex_avg[ys[hit], xs[hit]] = np.clip(
+        accum_low_rgb[hit] / accum_low_w[hit, None], 0, 255
+    ).astype(np.float32)
+    tex_best[ys[hit], xs[hit]] = np.clip(best_high_rgb[hit], 0, 255).astype(np.float32)
+
+    low_avg = cv2.GaussianBlur(tex_avg, (17, 17), 0)
+    low_best = cv2.GaussianBlur(tex_best, (17, 17), 0)
+    high_best = tex_best - low_best
+    tex_lap = np.clip(low_avg + 0.85 * high_best, 0, 255)
+
+    # Single-best-view lock on eyes, eyebrows & lips
+    feat_lock = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
+    feat_lock[ys[hit], xs[hit], 0] = np.clip((el_smooth[hit] - 0.20) / 0.25, 0.0, 1.0).astype(np.float32)
+    tex = np.clip(
+        tex_best * feat_lock + tex_lap * (1.0 - feat_lock), 0, 255
     ).astype(np.uint8)
 
     center_mask = (
