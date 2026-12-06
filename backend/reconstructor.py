@@ -801,7 +801,6 @@ class KatanReconstructor:
     best_high_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
     best_feat_w = np.zeros((len(pts_uv),), dtype=np.float64)
     best_feat_rgb = np.zeros((len(pts_uv), 3), dtype=np.float64)
-    has_bottom_view = any(is_bottom_view_flags)
 
     eye_l_ctr = 0.5 * (verts_m[1033] + verts_m[2119]) + np.array(
         [0.0, 0.005, 0.0]
@@ -849,6 +848,7 @@ class KatanReconstructor:
           and slot_names[i] == "bottom"
       )
       is_bottom_view_flags.append(bool(by_slot))
+    has_bottom_view = any(is_bottom_view_flags)
 
     still_cutoff = (
         len(orig_bgr_list) if num_still_views is None else num_still_views
