@@ -500,19 +500,11 @@ def fit_geometry_v2(
         loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
         loss_mag = torch.mean((offset_nose * nose_freedom_t) ** 2)
 
-<<<<<<< Updated upstream
-        loss = 12.0 * loss_fit3 + 14.0 * loss_n2d + 16.0 * loss_nsil + 900.0 * loss_smooth + 1.5 * loss_mag
-        loss.backward()
-        opt2.step()
-        with torch.no_grad():
-            offset_nose.clamp_(-0.008, 0.008)
-=======
         loss = 28.0 * loss_fit3 + 12.0 * loss_nlm3 + 18.0 * loss_n2d + 26.0 * loss_nsil + 420.0 * loss_smooth + 0.5 * loss_mag
         loss.backward()
         opt2.step()
         with torch.no_grad():
             offset_nose.clamp_(-0.011, 0.011)
->>>>>>> Stashed changes
 
     with torch.no_grad():
         stage1_np = verts_stage1.cpu().numpy().astype(np.float64)
