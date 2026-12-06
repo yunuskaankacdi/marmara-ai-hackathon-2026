@@ -1295,10 +1295,11 @@ class KatanReconstructor:
         dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
         cos_ang = np.clip(np.sum(dirs * fwd_eb[None, :], axis=1), -1.0, 1.0)
         ang_deg = np.degrees(np.arccos(cos_ang))
-        # Keep real iris intact (<23 deg), softly fade outer lash/lid bleed (23..36 deg) to natural sclera
-        scl_w = np.clip((ang_deg - 23.0) / 13.0, 0.0, 1.0)
+        # Keep real iris intact (<18 deg), softly fade outer lash/lid bleed (18..27 deg) to natural sclera
+        scl_w = np.clip((ang_deg - 18.0) / 9.0, 0.0, 1.0)
         scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
-        epx[side_cond] = epx[side_cond] * (1.0 - scl_w) + sclera_clean[None, :] * scl_w
+        sclera_nat = np.array([205.0, 198.0, 195.0], dtype=np.float32)
+        epx[side_cond] = epx[side_cond] * (1.0 - scl_w) + sclera_nat[None, :] * scl_w
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
@@ -1487,6 +1488,8 @@ class KatanReconstructor:
         np.float32
     )
     alpha = np.clip(dist_in / 32.0, 0.0, 1.0)[..., None]
+    # Never let outer_fill (skin/brown) bleed onto eyeball UV island edges
+    alpha[ys[is_eyeball_tri & hit], xs[is_eyeball_tri & hit], 0] = 1.0
     face_comp = tex.astype(np.float32) * alpha + outer_fill * (1.0 - alpha)
     neck_only_w = neck_feather * (1.0 - hair_factor)
     final_rgb = np.clip(
