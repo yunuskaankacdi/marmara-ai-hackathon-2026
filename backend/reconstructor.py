@@ -665,21 +665,26 @@ class KatanReconstructor:
 
       keep_u8 = (keep_hair * 255).astype(np.uint8)
       keep_u8 = cv2.morphologyEx(
-          keep_u8, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+          keep_u8, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)
       )
       keep_u8 = cv2.morphologyEx(
           keep_u8, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)
       )
-      keep_hair = cv2.GaussianBlur(keep_u8.astype(np.float32) / 255.0, (7, 7), 0)
+      keep_hair = cv2.GaussianBlur(
+          keep_u8.astype(np.float32) / 255.0, (11, 11), 0
+      )
 
     # Combine core face mask (feathering across temples) with validated hair envelope
     dist_core = cv2.distanceTransform(face_core_ds, cv2.DIST_L2, 5)
-    feather_px = max(22.0, min(fw, fh) * 0.22 / ds)
+    feather_px = max(24.0, min(fw, fh) * 0.24 / ds)
     core_w = np.clip(dist_core / feather_px, 0.0, 1.0)
     core_w = core_w * core_w * (3.0 - 2.0 * core_w)
 
-    combined_w = np.clip(np.maximum(core_w, keep_hair * 0.92), 0.0, 1.0)
-    valid_head_mask = (face_core_ds > 0) | (keep_hair > 0.15)
+    env_smooth = cv2.GaussianBlur(
+        np.maximum(core_w, keep_hair * 0.90).astype(np.float32), (7, 7), 0
+    )
+    combined_w = np.clip(np.maximum(core_w, env_smooth), 0.0, 1.0)
+    valid_head_mask = (face_core_ds > 0) | (keep_hair > 0.08)
     return combined_w, valid_head_mask
 
   def _project_multiview_uv_texture(
@@ -1384,7 +1389,7 @@ class KatanReconstructor:
     y3d_map = cv2.GaussianBlur(y3d_map, (25, 25), 0)
     z3d_map = cv2.GaussianBlur(z3d_map, (25, 25), 0)
 
-    top_hair = np.clip((y3d_map - 0.042) / 0.038, 0.0, 1.0)
+    top_hair = np.clip((y3d_map - 0.058) / 0.032, 0.0, 1.0)
     back_hair = np.clip((-z3d_map - 0.015) / 0.040, 0.0, 1.0) * np.clip(
         (y3d_map + 0.042) / 0.045, 0.0, 1.0
     )
