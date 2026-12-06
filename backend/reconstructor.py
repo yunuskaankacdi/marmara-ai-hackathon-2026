@@ -1325,7 +1325,15 @@ class KatanReconstructor:
         # Real human iris subtends ~25 deg; fade 24..30 deg to clean sclera
         scl_w = np.clip((ang_deg - 24.0) / 6.0, 0.0, 1.0)
         scl_w = (scl_w * scl_w * (3.0 - 2.0 * scl_w))[:, None]
-        epx[side_cond] = epx[side_cond] * (1.0 - scl_w) + sclera_nat[None, :] * scl_w
+        # Subtle upper-lid shadow on top edge so no white specks leak along upper lashes
+        top_sh = np.clip((e_pts[side_cond, 1] - (ctr_eb[1] + 0.003)) / 0.005, 0.0, 1.0)[:, None]
+        scl_target = sclera_nat[None, :] * (1.0 - 0.45 * top_sh)
+        epx_side = epx[side_cond] * (1.0 - scl_w) + scl_target * scl_w
+        # Clean pink lower-eyelid crescent bleed inside lower iris edge without touching dark iris
+        pink_bleed = (e_pts[side_cond, 1] < (ctr_eb[1] - 0.0005)) & ((epx_side[:, 0] - epx_side[:, 2]) > 18.0) & (epx_side.mean(axis=1) > 85.0)
+        if np.any(pink_bleed):
+          epx_side[pink_bleed] = sclera_nat[None, :]
+        epx[side_cond] = epx_side
       tex[ys[eye_hit], xs[eye_hit]] = np.clip(epx, 0, 255).astype(np.uint8)
 
     tex_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
