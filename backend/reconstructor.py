@@ -695,6 +695,90 @@ class KatanReconstructor:
     valid_head_mask = ((face_core_eroded > 0) | (keep_hair > 0.15)) & (~white_wall_leak)
     return combined_w, valid_head_mask
 
+  @staticmethod
+  def _laplacian_pyramid_blend(
+      base_img: np.ndarray,
+      detail_img: np.ndarray,
+      alpha_mask: np.ndarray,
+      levels: int = 4,
+  ) -> np.ndarray:
+    """Blend base (low-freq tone) and detail (crisp best-view) with a multi-band Laplacian pyramid."""
+    g_a = [base_img.astype(np.float32)]
+    g_b = [detail_img.astype(np.float32)]
+    g_m = [np.clip(alpha_mask.astype(np.float32), 0.0, 1.0)]
+    for _ in range(levels):
+      g_a.append(cv2.pyrDown(g_a[-1]))
+      g_b.append(cv2.pyrDown(g_b[-1]))
+      g_m.append(cv2.pyrDown(g_m[-1]))
+
+    l_a = [g_a[-1]]
+    l_b = [g_b[-1]]
+    for i in range(levels - 1, -1, -1):
+      size_hw = (g_a[i].shape[1], g_a[i].shape[0])
+      l_a.append(g_a[i] - cv2.pyrUp(g_a[i + 1], dstsize=size_hw))
+      l_b.append(g_b[i] - cv2.pyrUp(g_b[i + 1], dstsize=size_hw))
+
+    blended_pyr = []
+    for i in range(levels + 1):
+      m = g_m[levels - i]
+      if m.ndim == 2:
+        m = m[..., None]
+      blended_pyr.append(l_b[i] * m + l_a[i] * (1.0 - m))
+
+    out = blended_pyr[0]
+    for i in range(1, levels + 1):
+      size_hw = (blended_pyr[i].shape[1], blended_pyr[i].shape[0])
+      out = cv2.pyrUp(out, dstsize=size_hw) + blended_pyr[i]
+    return np.clip(out, 0.0, 255.0)
+
+  @staticmethod
+  def _compute_2d_landmark_uv_warp(
+      uv_norm: np.ndarray,
+      z_coords: np.ndarray,
+      ctrl_uv: np.ndarray,
+      ctrl_delta_hd: np.ndarray,
+  ) -> Tuple[np.ndarray, np.ndarray]:
+    """Smooth Gaussian-RBF 2D residual warp in UV space so eyes/brows/nose/lips lock 0-px to MediaPipe."""
+    if len(ctrl_uv) < 6:
+      zeros = np.zeros(len(uv_norm), dtype=np.float64)
+      return zeros, zeros
+
+    # Add zero-displacement ring around outer head perimeter so warp decays smoothly at temples/ears
+    angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+    ring_uv = np.stack(
+        [0.5 + 0.36 * np.cos(angles), 0.5 + 0.36 * np.sin(angles)], axis=1
+    )
+    ring_delta = np.zeros((len(ring_uv), 2), dtype=np.float64)
+
+    all_uv = np.vstack([ctrl_uv, ring_uv])
+    all_delta = np.vstack([ctrl_delta_hd, ring_delta])
+
+    sigma = 0.068
+    diff_c = all_uv[:, None, :] - all_uv[None, :, :]
+    dist2_c = np.sum(diff_c * diff_c, axis=2)
+    K_mat = np.exp(-dist2_c / (2.0 * sigma * sigma))
+    K_mat += 0.06 * np.eye(len(all_uv), dtype=np.float64)
+    weights = np.linalg.solve(K_mat, all_delta)
+
+    # Evaluate only on front-facing UV pixels (z > 0.0) in chunks to stay memory-light
+    du = np.zeros(len(uv_norm), dtype=np.float64)
+    dv = np.zeros(len(uv_norm), dtype=np.float64)
+    front_mask = z_coords > 0.0
+    front_idx = np.where(front_mask)[0]
+    chunk = 65536
+    for s in range(0, len(front_idx), chunk):
+      sl = front_idx[s : s + chunk]
+      d2 = np.sum(
+          (uv_norm[sl, None, :] - all_uv[None, :, :]) ** 2, axis=2
+      )
+      phi = np.exp(-d2 / (2.0 * sigma * sigma))
+      res = phi @ weights
+      du[sl] = res[:, 0]
+      dv[sl] = res[:, 1]
+
+    taper = np.clip((z_coords - 0.005) / 0.025, 0.0, 1.0)
+    return np.clip(du * taper, -24.0, 24.0), np.clip(dv * taper, -24.0, 24.0)
+
   def _project_multiview_uv_texture(
       self,
       verts_m: np.ndarray,
@@ -978,6 +1062,39 @@ class KatanReconstructor:
         u_hd = proj[:, 0] / np.maximum(z_cam, 1e-6)
         v_hd = proj[:, 1] / np.maximum(z_cam, 1e-6)
 
+        # Apply smooth 2D MediaPipe->FLAME UV residual warp on frontal views for 0-px eye/brow/nose/lip lock
+        if abs(info.yaw_deg) < 22.0 and lms_hd_float is not None:
+          warp_pairs = list(rigid_mp_to_flame) + [(291, 1717), (61, 2834)]
+          ctrl_uv_list = []
+          ctrl_d_list = []
+          for mp_w, fl_w in warp_pairs:
+            u_nw, v_nw = float(info.landmarks_2d[mp_w, 0]), float(
+                info.landmarks_2d[mp_w, 1]
+            )
+            if 0.02 < u_nw < 0.98 and 0.02 < v_nw < 0.98:
+              p_w = (verts_m[fl_w] @ R_fl.T) + t_fl
+              if p_w[2] > 0.10:
+                pr_w = p_w @ K_hd.T
+                px_3d = pr_w[0] / pr_w[2]
+                py_3d = pr_w[1] / pr_w[2]
+                dx_w = float(lms_hd_float[mp_w, 0] - px_3d)
+                dy_w = float(lms_hd_float[mp_w, 1] - py_3d)
+                if (dx_w * dx_w + dy_w * dy_w) <= 24.0 * 24.0:
+                  ctrl_uv_list.append(uvs[fl_w])
+                  ctrl_d_list.append([dx_w, dy_w])
+          if len(ctrl_uv_list) >= 8:
+            uv_pts_norm = np.stack(
+                [xs / float(tex_size - 1), ys / float(tex_size - 1)], axis=1
+            )
+            du_w, dv_w = self._compute_2d_landmark_uv_warp(
+                uv_pts_norm,
+                pts_uv[:, 2],
+                np.asarray(ctrl_uv_list, dtype=np.float64),
+                np.asarray(ctrl_d_list, dtype=np.float64),
+            )
+            u_hd = u_hd + du_w
+            v_hd = v_hd + dv_w
+
         u_sq = (u_hd + meta["left"]) * meta["scale"]
         v_sq = (v_hd + meta["top"]) * meta["scale"]
 
@@ -1200,7 +1317,7 @@ class KatanReconstructor:
         best_feat_w[better_feat] = w[better_feat[valid]]
         best_feat_rgb[better_feat] = sampled_rgb[better_feat[valid]]
 
-    # Multi-band (2-band Laplacian) blend: smooth low-freq tone across views + crisp best-view high-freq detail
+    # 4-level Laplacian pyramid multi-band blend: seamless low-freq lighting + crisp high-freq detail
     # Eyes, eyebrows, and lips (el_smooth > 0.25) strictly lock to single best view (zero ghosting)
     tex_avg = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     tex_best = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
@@ -1210,16 +1327,19 @@ class KatanReconstructor:
     ).astype(np.float32)
     tex_best[ys[hit], xs[hit]] = np.clip(best_high_rgb[hit], 0, 255).astype(np.float32)
 
-    low_avg = cv2.GaussianBlur(tex_avg, (17, 17), 0)
-    low_best = cv2.GaussianBlur(tex_best, (17, 17), 0)
-    high_best = tex_best - low_best
-    tex_lap = np.clip(low_avg + 0.85 * high_best, 0, 255)
-
-    # Single-best-view lock on eyes, eyebrows & lips
-    feat_lock = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
-    feat_lock[ys[hit], xs[hit], 0] = np.clip((el_smooth[hit] - 0.20) / 0.25, 0.0, 1.0).astype(np.float32)
+    feat_lock = np.zeros((tex_size, tex_size), dtype=np.float32)
+    feat_lock[ys[hit], xs[hit]] = np.clip(
+        (el_smooth[hit] - 0.18) / 0.28, 0.0, 1.0
+    ).astype(np.float32)
+    detail_blend = np.clip(0.88 * np.ones_like(feat_lock) + 0.12 * feat_lock, 0.0, 1.0)
+    tex_pyr = self._laplacian_pyramid_blend(
+        tex_avg, tex_best, detail_blend, levels=4
+    )
     tex = np.clip(
-        tex_best * feat_lock + tex_lap * (1.0 - feat_lock), 0, 255
+        tex_best * feat_lock[..., None]
+        + tex_pyr * (1.0 - feat_lock[..., None]),
+        0,
+        255,
     ).astype(np.uint8)
 
     center_mask = (
@@ -1241,6 +1361,7 @@ class KatanReconstructor:
 
     eye_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     lips_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+    nostril_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     masks_pkl = (
         self.flame_pkl_path.parent / "FLAME_masks.pkl"
         if hasattr(self, "flame_pkl_path")
@@ -1250,6 +1371,11 @@ class KatanReconstructor:
         np.any(tris_hit >= 3931, axis=1) | (d_eye_l < 0.72) | (d_eye_r < 0.72)
     )
     is_lip_px = d_mouth < 0.85
+    is_nostril_px = (
+        (d_nostril < 1.15)
+        & (nrms_uv[:, 1] < -0.15)
+        & (pts_uv[:, 2] > 0.022)
+    )
     if masks_pkl is not None and masks_pkl.exists():
       try:
         import pickle
@@ -1268,7 +1394,10 @@ class KatanReconstructor:
         pass
     eye_uv_mask[ys[is_eye_px], xs[is_eye_px]] = 255
     lips_uv_mask[ys[is_lip_px], xs[is_lip_px]] = 255
-    feature_uv_mask = cv2.bitwise_or(eye_uv_mask, lips_uv_mask)
+    nostril_uv_mask[ys[is_nostril_px], xs[is_nostril_px]] = 255
+    feature_uv_mask = cv2.bitwise_or(
+        cv2.bitwise_or(eye_uv_mask, lips_uv_mask), nostril_uv_mask
+    )
     feature_border_mask = cv2.dilate(
         feature_uv_mask, np.ones((3, 3), np.uint8)
     )
@@ -1295,7 +1424,7 @@ class KatanReconstructor:
         tex = cv2.inpaint(tex, skin_pinholes, 5, cv2.INPAINT_TELEA)
       tex_mask = cv2.bitwise_or(tex_mask, skin_pinholes)
 
-    for feat_mask in (eye_uv_mask, lips_uv_mask):
+    for feat_mask in (eye_uv_mask, lips_uv_mask, nostril_uv_mask):
       feat_holes = cv2.bitwise_and(pinholes, feat_mask)
       if np.any(feat_holes > 0):
         inpainted_feat = cv2.inpaint(tex, feat_holes, 3, cv2.INPAINT_TELEA)
@@ -1396,7 +1525,7 @@ class KatanReconstructor:
     y3d_map = cv2.GaussianBlur(y3d_map, (25, 25), 0)
     z3d_map = cv2.GaussianBlur(z3d_map, (25, 25), 0)
 
-    top_hair = np.clip((y3d_map - 0.042) / 0.038, 0.0, 1.0)
+    top_hair = np.clip((y3d_map - 0.056) / 0.032, 0.0, 1.0)
     back_hair = np.clip((-z3d_map - 0.015) / 0.040, 0.0, 1.0) * np.clip(
         (y3d_map + 0.042) / 0.045, 0.0, 1.0
     )
