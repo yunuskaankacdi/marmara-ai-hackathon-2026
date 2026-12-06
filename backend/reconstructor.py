@@ -1063,12 +1063,18 @@ class KatanReconstructor:
 
       depth_grid = np.full((518, 518), np.inf, dtype=np.float32)
       np.minimum.at(depth_grid, (vv, vu), vc[:, 2].astype(np.float32))
-      depth_min = cv2.erode(depth_grid, np.ones((3, 3), np.uint8))
+      raw_fin_pct = float(np.mean(np.isfinite(depth_grid))) * 100.0
+      depth_min = cv2.erode(depth_grid, np.ones((7, 7), np.uint8))
+      min_fin_pct = float(np.mean(np.isfinite(depth_min))) * 100.0
+      print(f"[reconstructor] cam={idx_cam} is_bottom={is_bottom} depth_grid_finite={raw_fin_pct:.2f}% -> eroded7x7={min_fin_pct:.2f}%")
 
       iu_sq = np.clip(np.round(u_sq).astype(np.int32), 0, 517)
       iv_sq = np.clip(np.round(v_sq).astype(np.int32), 0, 517)
-      occ_w = np.clip(
-          (depth_min[iv_sq, iu_sq] + 0.0075 - z_cam) / 0.005, 0.0, 1.0
+      d_val = depth_min[iv_sq, iu_sq]
+      occ_w = np.where(
+          np.isfinite(d_val),
+          np.clip((d_val + 0.0075 - z_cam) / 0.005, 0.0, 1.0),
+          0.0,
       )
       not_occluded = occ_w > 0.02
 
@@ -1174,6 +1180,14 @@ class KatanReconstructor:
             np.exp(-1.5 * (d_mouth[valid] ** 2)),
         ])
         w *= nostril_boost * np.clip(eye_mouth_block, 0.0, 1.0)
+        # Zero bottom-camera weight on lower chin/neck (y < -0.040) so occluded face never projects there
+        w[pts_uv[valid, 1] < -0.040] = 0.0
+
+      neck_sub = pts_uv[valid, 1] < -0.045
+      if np.any(neck_sub):
+        w_tot = float(np.sum(w)) + 1e-8
+        w_neck = float(np.sum(w[neck_sub]))
+        print(f"[reconstructor] cam={idx_cam} is_bottom={is_bottom} neck_w={w_neck:.2f} ({w_neck/w_tot*100:.1f}% of cam w)")
       else:
         if has_bottom_view:
           nostril_damp = 1.0 - 0.50 * np.exp(-2.0 * (d_nostril[valid] ** 2))
@@ -1223,7 +1237,7 @@ class KatanReconstructor:
     tex_best[ys[hit], xs[hit]] = np.clip(best_high_rgb[hit], 0, 255).astype(np.float32)
 
     detail_w = np.full((tex_size, tex_size, 1), 0.85, dtype=np.float32)
-    neck_fade = np.clip((pts_uv[:, 1] + 0.055) / 0.035, 0.0, 1.0).astype(np.float32)
+    neck_fade = np.clip((pts_uv[:, 1] + 0.040) / 0.025, 0.0, 1.0).astype(np.float32)
     nostril_fade = (1.0 - 0.70 * np.exp(-2.0 * (d_nostril ** 2))).astype(np.float32)
     detail_w[ys, xs, 0] = 0.85 * neck_fade * nostril_fade
     neck_smooth_w = np.zeros((tex_size, tex_size, 1), dtype=np.float32)
