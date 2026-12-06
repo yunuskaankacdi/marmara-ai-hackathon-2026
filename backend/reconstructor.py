@@ -1157,6 +1157,17 @@ class KatanReconstructor:
           * occ_w[valid]
       )
 
+      nostril_interior = (
+          (d_nostril[valid] < 1.10)
+          & (nrms_uv[valid, 1] < -0.30)
+          & (pts_uv[valid, 2] > 0.024)
+      )
+      if np.any(nostril_interior):
+        bright_glare = (
+            sampled_rgb.mean(axis=1) > float(ref_skin_median.mean()) * 1.04
+        )
+        w[nostril_interior & bright_glare] *= 0.05
+
       if is_bottom:
         nostril_boost = 1.0 + 2.4 * np.exp(-1.2 * (d_nostril[valid] ** 2))
         eye_mouth_block = 1.0 - np.maximum.reduce([
@@ -1209,6 +1220,7 @@ class KatanReconstructor:
 
     eye_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     lips_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
+    nostril_uv_mask = np.zeros((tex_size, tex_size), dtype=np.uint8)
     masks_pkl = (
         self.flame_pkl_path.parent / "FLAME_masks.pkl"
         if hasattr(self, "flame_pkl_path")
@@ -1218,6 +1230,11 @@ class KatanReconstructor:
         np.any(tris_hit >= 3931, axis=1) | (d_eye_l < 0.72) | (d_eye_r < 0.72)
     )
     is_lip_px = d_mouth < 0.85
+    is_nostril_px = (
+        (d_nostril < 1.15)
+        & (nrms_uv[:, 1] < -0.15)
+        & (pts_uv[:, 2] > 0.022)
+    )
     if masks_pkl is not None and masks_pkl.exists():
       try:
         import pickle
@@ -1236,7 +1253,10 @@ class KatanReconstructor:
         pass
     eye_uv_mask[ys[is_eye_px], xs[is_eye_px]] = 255
     lips_uv_mask[ys[is_lip_px], xs[is_lip_px]] = 255
-    feature_uv_mask = cv2.bitwise_or(eye_uv_mask, lips_uv_mask)
+    nostril_uv_mask[ys[is_nostril_px], xs[is_nostril_px]] = 255
+    feature_uv_mask = cv2.bitwise_or(
+        cv2.bitwise_or(eye_uv_mask, lips_uv_mask), nostril_uv_mask
+    )
     feature_border_mask = cv2.dilate(
         feature_uv_mask, np.ones((3, 3), np.uint8)
     )
@@ -1263,7 +1283,7 @@ class KatanReconstructor:
         tex = cv2.inpaint(tex, skin_pinholes, 5, cv2.INPAINT_TELEA)
       tex_mask = cv2.bitwise_or(tex_mask, skin_pinholes)
 
-    for feat_mask in (eye_uv_mask, lips_uv_mask):
+    for feat_mask in (eye_uv_mask, lips_uv_mask, nostril_uv_mask):
       feat_holes = cv2.bitwise_and(pinholes, feat_mask)
       if np.any(feat_holes > 0):
         inpainted_feat = cv2.inpaint(tex, feat_holes, 3, cv2.INPAINT_TELEA)
