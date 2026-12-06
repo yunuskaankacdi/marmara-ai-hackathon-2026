@@ -217,22 +217,22 @@ def fit_geometry_v2(
 
     # Strictly masked nose weights (boundary tapers smoothly to zero)
     smooth_nose_w = (
-        np.clip((0.028 - np.abs(v_tpl_np[:, 0])) / 0.008, 0.0, 1.0)
-        * np.clip((v_tpl_np[:, 1] + 0.020) / 0.009, 0.0, 1.0)
-        * np.clip((0.042 - v_tpl_np[:, 1]) / 0.009, 0.0, 1.0)
+        np.clip((0.033 - np.abs(v_tpl_np[:, 0])) / 0.009, 0.0, 1.0)
+        * np.clip((v_tpl_np[:, 1] + 0.021) / 0.009, 0.0, 1.0)
+        * np.clip((0.046 - v_tpl_np[:, 1]) / 0.009, 0.0, 1.0)
         * np.clip((v_tpl_np[:, 2] - 0.032) / 0.009, 0.0, 1.0)
         * is_skin.astype(np.float32)
     ).astype(np.float32)
     nose_freedom_t = torch.tensor(smooth_nose_w, dtype=torch.float32, device=dev).unsqueeze(-1)
     nose_mask_t = torch.tensor(smooth_nose_w > 0.05, dtype=torch.bool, device=dev)
 
-    # Midline profile vertices (radix -> dorsum -> tip -> columella -> upper/lower lip -> chin)
+    # Midline profile vertices (nasion/radix -> dorsum -> tip -> columella)
     profile_line_idx_np = np.where(
         is_skin
         & (np.abs(v_tpl_np[:, 0]) < 0.0085)
-        & (v_tpl_np[:, 1] > -0.020)
-        & (v_tpl_np[:, 1] < 0.044)
-        & (v_tpl_np[:, 2] > 0.032)
+        & (v_tpl_np[:, 1] > -0.021)
+        & (v_tpl_np[:, 1] < 0.048)
+        & (v_tpl_np[:, 2] > 0.030)
     )[0]
     profile_line_idx_t = torch.tensor(profile_line_idx_np, dtype=torch.long, device=dev)
 
@@ -303,10 +303,10 @@ def fit_geometry_v2(
                         t_init = tv_p.reshape(3)
                         init_src = "SQPnP"
 
-        # Detect whether this view is a ±90° profile with MediaPipe alignment and extract nose silhouette contour
+        # Detect whether this view is a ±90° profile and extract nose silhouette contour
         is_profile = (slot in ("profile_right", "profile_left")) or (has_lms and abs(info.yaw_deg) >= 52.0)
         sil_pts = None
-        if is_profile and has_lms and slot != "bottom" and len(profile_line_idx_np) > 0:
+        if is_profile and slot != "bottom" and len(profile_line_idx_np) > 0:
             pc_h = (v_tpl_np[profile_line_idx_np] @ R_init.T) + t_init[None, :]
             pr_h = pc_h @ K_base.T
             uv_h = pr_h[:, :2] / np.maximum(pc_h[:, 2:3], 1e-6)
@@ -393,7 +393,11 @@ def fit_geometry_v2(
                 pred_sil = torch.stack([u_s, v_s], dim=1)
                 sd = torch.cdist(pred_sil.unsqueeze(0), c["sil_t"].unsqueeze(0)).squeeze(0)
                 d_s, _ = sd.min(dim=1)
-                loss_sil = loss_sil + torch.mean(torch.clamp(d_s / c["scale_norm"], max=0.04) ** 2)
+                d_s_rev, _ = sd.min(dim=0)
+                loss_sil = loss_sil + 0.5 * (
+                    torch.mean(torch.clamp(d_s / c["scale_norm"], max=0.04) ** 2)
+                    + torch.mean(torch.clamp(d_s_rev / c["scale_norm"], max=0.04) ** 2)
+                )
                 n_sil += 1
 
         if n_2d > 0:
@@ -429,15 +433,16 @@ def fit_geometry_v2(
     offset_nose = torch.zeros_like(verts_stage1, requires_grad=True)
     base_edge_diff = verts_stage1[edge_u_t] - verts_stage1[edge_v_t]
     nose_outer_mask_t = torch.tensor(
-        (smooth_nose_w > 0.15) & (v_tpl_np[:, 2] > 0.042),
+        (smooth_nose_w > 0.12) & (v_tpl_np[:, 2] > 0.035),
         dtype=torch.bool,
         device=dev,
     )
     dense_nose_mask = dense_final_t[:, 2] > 0.025
     dense_nose_t = dense_final_t[dense_nose_mask] if dense_nose_mask.sum() > 50 else dense_final_t
+    nose_lm_mask = smooth_nose_w[dst_idx] > 0.15
 
-    opt2 = torch.optim.Adam([offset_nose], lr=0.0008)
-    for _ in range(95):
+    opt2 = torch.optim.Adam([offset_nose], lr=0.0014)
+    for _ in range(120):
         opt2.zero_grad()
         cur_verts = verts_stage1 + offset_nose * nose_freedom_t
 
@@ -447,6 +452,11 @@ def fit_geometry_v2(
         d_mesh_to_obs, _ = dists.min(dim=0)
         valid_m = d_mesh_to_obs < 0.012
         loss_fit3 = torch.mean(d_mesh_to_obs[valid_m] ** 2) if valid_m.any() else torch.tensor(0.0, device=dev)
+        loss_nlm3 = (
+            torch.mean(lm_w_t[nose_lm_mask, None] * (cur_verts[lm_idx_t[nose_lm_mask]] - lm_final_t[nose_lm_mask]) ** 2)
+            if nose_lm_mask.any()
+            else torch.tensor(0.0, device=dev)
+        )
 
         # Multi-view 2D nose landmarks + ±90° nose profile silhouette
         loss_n2d = torch.tensor(0.0, device=dev)
@@ -474,7 +484,11 @@ def fit_geometry_v2(
                 pred_sil = torch.stack([f_c * (p_cam_s[:, 0] / z_s) + cx_c, f_c * (p_cam_s[:, 1] / z_s) + cy_c], dim=1)
                 sd = torch.cdist(pred_sil.unsqueeze(0), c["sil_t"].unsqueeze(0)).squeeze(0)
                 d_s, _ = sd.min(dim=1)
-                loss_nsil = loss_nsil + torch.mean(torch.clamp(d_s / c["scale_norm"], max=0.035) ** 2)
+                d_s_rev, _ = sd.min(dim=0)
+                loss_nsil = loss_nsil + 0.5 * (
+                    torch.mean(torch.clamp(d_s / c["scale_norm"], max=0.035) ** 2)
+                    + torch.mean(torch.clamp(d_s_rev / c["scale_norm"], max=0.035) ** 2)
+                )
                 ns_cnt += 1
 
         if n2_cnt > 0:
@@ -486,11 +500,19 @@ def fit_geometry_v2(
         loss_smooth = torch.mean((cur_edge_diff - base_edge_diff) ** 2)
         loss_mag = torch.mean((offset_nose * nose_freedom_t) ** 2)
 
+<<<<<<< Updated upstream
         loss = 12.0 * loss_fit3 + 14.0 * loss_n2d + 16.0 * loss_nsil + 900.0 * loss_smooth + 1.5 * loss_mag
         loss.backward()
         opt2.step()
         with torch.no_grad():
             offset_nose.clamp_(-0.008, 0.008)
+=======
+        loss = 28.0 * loss_fit3 + 12.0 * loss_nlm3 + 18.0 * loss_n2d + 26.0 * loss_nsil + 420.0 * loss_smooth + 0.5 * loss_mag
+        loss.backward()
+        opt2.step()
+        with torch.no_grad():
+            offset_nose.clamp_(-0.011, 0.011)
+>>>>>>> Stashed changes
 
     with torch.no_grad():
         stage1_np = verts_stage1.cpu().numpy().astype(np.float64)
